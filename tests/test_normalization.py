@@ -2,7 +2,6 @@
 import json
 import os
 import sqlite3
-from contextlib import closing
 import sys
 import tempfile
 import unittest
@@ -15,6 +14,7 @@ from lyfind.auth import AuthService
 from lyfind.claim_answers import ClaimAnswers
 from lyfind.database import Database, SCHEMA_VERSION
 from lyfind.seed import seed_demo
+from lyfind.users import DomainError
 from lyfind.services import Service
 from lyfind.users import User
 
@@ -78,7 +78,7 @@ class NormalizationTests(unittest.TestCase):
             self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
         backups = list((self.root / 'backups' / 'schema_migrations').glob('*/test.sqlite3'))
         self.assertEqual(len(backups), 1)
-        with closing(sqlite3.connect(backups[0])) as conn:
+        with sqlite3.connect(backups[0]) as conn:
             self.assertEqual(json.loads(conn.execute('SELECT answers FROM claims WHERE id=?', (self.claim_id,)).fetchone()[0]), answers)
         self.assertTrue(self.db.check()['ok'])
 
@@ -129,12 +129,19 @@ class NormalizationTests(unittest.TestCase):
             'last_name': 'Miole', 'suffix': 'Jr.', 'phone': '',
         })
         self.assertEqual(user.name, 'John Keneth Lopez Miole Jr.')
+        with self.assertRaises(DomainError) as error:
+            self.service.update_profile(user, {
+                'first_name': 'John Keneth', 'last_name': 'Miole', 'suffix': 'III;',
+            })
+        self.assertIn('suffix', error.exception.fields)
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute('SELECT suffix FROM users WHERE id=?', (user.id,)).fetchone()[0], 'Jr.')
         staff = self.service.manage_staff(user, {
-            'action': 'create', 'name': 'Daniel Cruz', 'email': 'daniel@example.org',
-            'password': 'VioletKettle42!',
+            'action': 'create', 'first_name': 'Daniel', 'last_name': 'Cruz', 'email': 'daniel@example.org',
+            'password': 'violet kettle 42', 'student_number': '2024-02-48391',
         })
         updated = self.service.manage_staff(user, {
-            'action': 'update', 'user_id': staff['id'], 'name': 'Daniel Reyes',
+            'action': 'update', 'user_id': staff['id'], 'first_name': 'Daniel', 'last_name': 'Reyes',
         })
         self.assertEqual(updated['name'], 'Daniel Reyes')
         self.assertEqual(updated['last_name'], 'Reyes')
@@ -148,19 +155,19 @@ class NormalizationTests(unittest.TestCase):
             email = 'new.guest@example.org'
             sent = auth.register(email)
             setup = auth.verify_signup(email, sent['demo_code'])
-            guest = auth.finish_guest(email, setup['setup_token'], 'VioletKettle42!',
+            guest = auth.finish_guest(email, setup['setup_token'], 'violet kettle 42',
                                       first_name='John Keneth', last_name='Miole')
             self.assertEqual(guest.name, 'John Keneth Miole')
-            self.assertEqual(auth.password_login(email, 'VioletKettle42!').id, guest.id)
+            self.assertEqual(auth.password_login(email, 'violet kettle 42').id, guest.id)
             email = '2025-2-01234@lpunetwork.edu.ph'
             self.service.roster_save(self.admin, {'email': email, 'role': 'student'})
             sent = auth.request_school_code(email)
             setup = auth.verify_school_code(email, sent['demo_code'])
-            student = auth.set_school_password(email, setup['setup_token'], 'VioletKettle42!',
+            student = auth.set_school_password(email, setup['setup_token'], 'violet kettle 42',
                                                first_name='Maria', last_name='Reyes')
             self.assertEqual(student.name, 'Maria Reyes')
             self.assertEqual(student.student_number, '2025-2-01234')
-            self.assertEqual(auth.password_login(email, 'VioletKettle42!').id, student.id)
+            self.assertEqual(auth.password_login(email, 'violet kettle 42').id, student.id)
 
     def test_future_schema_is_refused_without_downgrading_it(self):
         with self.db.connect() as conn:

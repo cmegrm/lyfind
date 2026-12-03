@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lyfind.ai_runtime import DINO_DIR, LocalAI
 from lyfind.database import Database
-from lyfind.matching import AIMatchingService, calculate_match_score, cosine, ScoreWeights
+from lyfind.matching import AIMatchingService, calculate_match_score, cosine
 from lyfind.services import Service
 from lyfind.users import User
 
@@ -24,7 +24,7 @@ except ImportError:
     DINO_READY = False
 
 
-@unittest.skipUnless(DINO_READY and os.getenv('RUN_EXPERIMENTAL_MATCHING_TESTS') == '1', "Historical eight-clue experiment. Production photo checks are in test_proposal_photos.py.")
+@unittest.skipUnless(DINO_READY, "DINOv2 is not installed here. Run python3 setup_ai.py to enable it.")
 class RealPhotoMatchingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -32,7 +32,7 @@ class RealPhotoMatchingTests(unittest.TestCase):
         cls.ai = LocalAI()
         if not cls.ai.prepare():
             raise unittest.SkipTest(cls.ai.reason)
-        cls.svc = AIMatchingService(cls.ai.adapter, ScoreWeights(), cls.ai.calibration)
+        cls.svc = AIMatchingService(cls.ai.adapter, cls.ai.weights, cls.ai.calibration)
         cls.owner = str(PHOTOS / "backpack-owner.jpg")
         cls.same = str(PHOTOS / "backpack-same-found.jpg")
         cls.other_bag = str(PHOTOS / "backpack-found.jpg")

@@ -1,0 +1,15 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const src=fs.readFileSync('static/app.js','utf8');
+let handlers={},focused='',closed=0,events=[];
+const picker={setAttribute(){},addEventListener(k,f){handlers[k]=f},querySelector(s){return {focus(){focused=s}}},showModal(){},close(){closed++;handlers.close()},remove(){}};
+const input={value:'2026-11-24',isConnected:true,getAttribute(k){return {min:'2026-10-24',max:'2026-11-24'}[k]},focus(){focused='input'},dispatchEvent(e){events.push(e.type)}};
+const ctx=vm.createContext({document:{createElement:()=>picker,body:{append(){}}},today:()=> '2026-11-24',parseDay:s=>new Date(s+'T00:00:00'),dayKey:d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-'),esc:s=>String(s),Event:class{constructor(type){this.type=type}}});
+vm.runInContext(src.slice(src.indexOf('function openDateCalendar('),src.indexOf("document.addEventListener('click', event => {",src.indexOf('function openDateCalendar('))),ctx);
+ctx.input=input;vm.runInContext('openDateCalendar(input)',ctx);
+const key=(k,date)=>{let prevented=false,stopped=false;handlers.keydown({key:k,target:{matches:()=>true,dataset:{date}},preventDefault(){prevented=true},stopImmediatePropagation(){stopped=true}});assert(prevented&&stopped)};
+key('ArrowLeft','2026-11-24');assert(focused.includes('2026-11-23'));
+const before=focused;key('ArrowRight','2026-11-24');assert.equal(focused,before,'future date must stay disabled');
+handlers.click({target:{closest:()=>({disabled:false,dataset:{date:'2026-11-23'},hasAttribute:()=>false})}});
+assert.equal(input.value,'2026-11-23');assert.deepEqual(events,['input','change']);assert.equal(focused,'input');
+ctx.input=input;vm.runInContext('openDateCalendar(input)',ctx);key('Escape','2026-11-23');assert.equal(closed,2);
+console.log('Calendar regression checks passed: keyboard navigation, date bounds, selection events, Escape isolation, focus return.');

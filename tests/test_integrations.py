@@ -67,18 +67,20 @@ class IntegrationTests(unittest.TestCase):
     def test_live_smtp_sends_code_over_tls_without_returning_it(self):
         with patch.dict(os.environ,{"SMTP_HOST":"mail.example","SMTP_FROM":"csa@example.org"}),patch('lyfind.auth.smtplib.SMTP') as smtp:
             self.auth.smtp_enabled=True
-            result=self.auth.request_school_code("2025-1-12345@lpunetwork.edu.ph")
+            result=self.auth.request_school_code("visitor@lpu.edu.ph")
             self.assertNotIn("demo_code",result)
             client=smtp.return_value
             client.starttls.assert_called_once()
             message=client.send_message.call_args.args[0]
-            self.assertEqual(message['To'],"2025-1-12345@lpunetwork.edu.ph")
-            self.assertIn("Use this code",message.get_body(preferencelist=("plain",)).get_content())
+            self.assertEqual(message['To'],"visitor@lpu.edu.ph")
+            plain = message.get_body(preferencelist=('plain',))
+            self.assertIsNotNone(plain)
+            self.assertIn("Your LyFind code is", plain.get_content())
 
     def test_failed_mail_removes_unusable_code(self):
         with patch.dict(os.environ,{"SMTP_HOST":"mail.example","SMTP_FROM":"csa@example.org"}),patch('lyfind.auth.smtplib.SMTP',side_effect=smtplib.SMTPException("unavailable")):
             self.auth.smtp_enabled=True
-            with self.assertRaises(DomainError):self.auth.request_school_code("2025-1-12345@lpunetwork.edu.ph")
+            with self.assertRaises(DomainError):self.auth.request_school_code("visitor@lpu.edu.ph")
         with self.db.connect() as c:self.assertEqual(c.execute("SELECT COUNT(*) FROM email_codes WHERE used=0").fetchone()[0],0)
 
     def test_readiness_does_not_expose_credentials(self):

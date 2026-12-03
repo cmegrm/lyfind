@@ -1,14 +1,14 @@
 """One password rulebook. The sign-up checklist in static/app.js mirrors these four rules."""
 
 MIN_LENGTH = 8
-MAX_LENGTH = 128
+MAX_LENGTH = 20
 
 # Each rule has a short checklist label (shown live on the form) and a full sentence for errors.
 RULES = (
-    ("length", "{n} to 128 characters, spaces not counted", "Use {n} to 128 characters. Spaces do not count."),
+    ("length", "{n} to 20 characters, spaces not counted", "Use {n} to 20 characters. Spaces do not count."),
     ("identity", "Not your name or email", "Do not use your name or email in your password."),
-    ("letter", "Uppercase and lowercase letters", "Include an uppercase and a lowercase letter."),
-    ("mix", "A number and a symbol", "Include a number and a symbol."),
+    ("letter", "Has a letter", "Add at least one letter."),
+    ("mix", "Has a number or symbol", "Add a number or a symbol."),
 )
 
 
@@ -32,8 +32,8 @@ def checklist(password, name="", email="", minimum=MIN_LENGTH):
     return {
         "length": minimum <= size <= MAX_LENGTH and len(password) <= MAX_LENGTH,
         "identity": not uses_identity,
-        "letter": any(ch.isupper() for ch in password) and any(ch.islower() for ch in password),
-        "mix": any(ch.isdigit() for ch in password) and any(not ch.isalnum() and not ch.isspace() for ch in password),
+        "letter": any(ch.isalpha() for ch in password),
+        "mix": any(not ch.isalpha() for ch in password),
     }
 
 

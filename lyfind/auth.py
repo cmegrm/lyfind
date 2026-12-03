@@ -10,18 +10,17 @@ import ssl
 import time
 from datetime import date
 from email.message import EmailMessage
-from email_templates import code_email
 
 from lyfind.domain import DomainError
 from lyfind.passwords import first_problem
-from lyfind.users import User, check_password, hash_password, optional_phone, person_name, split_display_name
+from lyfind.users import STAFF_ROLES, User, check_password, hash_password, optional_phone, person_name, split_display_name
 
 
 DENIED = "We could not sign you in with that email. Contact the CSA office."
 # LPU student emails are year-digit-five digits at lpunetwork.edu.ph. Screens only show @lpunetwork.edu.ph.
 STUDENT_DOMAIN = "lpunetwork.edu.ph"
 STUDENT_EXAMPLE = "@" + STUDENT_DOMAIN
-STUDENT_LOCAL = re.compile(r"(\d{4})-(\d)-(\d{5})", re.ASCII)
+STUDENT_LOCAL = re.compile(r"(\d{4})-(\d{1,2})-(\d{5})", re.ASCII)
 FORMAT_ERROR = "That does not look like a student email. Use your @lpunetwork.edu.ph address."
 
 
@@ -33,9 +32,21 @@ def student_number(email, campus_codes=(), this_year=None):
         return ""
     if not 2000 <= int(match.group(1)) <= (this_year or date.today().year):
         return ""
-    if campus_codes and match.group(2) not in campus_codes:
+    if campus_codes and not any(code.isdigit() and int(code) == int(match.group(2)) for code in campus_codes):
         return ""
     return local
+def require_account_number(value):
+    number = str(value or "").strip()
+    if not number:
+        raise DomainError("Enter your LPU account number.", field="student_number")
+    if not student_number(f"{number}@{STUDENT_DOMAIN}"):
+        raise DomainError(
+            "Enter your enrollment or start year, a two-digit code, and five digits, like 2025-02-48317.",
+            field="student_number",
+        )
+    return number
+
+
 DISPOSABLE_DOMAINS = frozenset("""mailinator.com guerrillamail.com guerrillamail.net sharklasers.com 10minutemail.com 10minutemail.net
 tempmail.com temp-mail.org temp-mail.io tempmailo.com yopmail.com yopmail.net trashmail.com trashmail.net getnada.com nada.email
 throwawaymail.com maildrop.cc dispostable.com fakeinbox.com mintemail.com mohmal.com emailondeck.com burnermail.io spamgourmet.com
@@ -75,7 +86,7 @@ class AuthService:
                 client_credential=self.client_secret,
             )
         # Students use lpunetwork.edu.ph. lpu.edu.ph stays allowed for professors and staff. Override with UNIVERSITY_EMAIL_DOMAINS.
-        self.school_domains = self.domains or {STUDENT_DOMAIN}
+        self.school_domains = self.domains or {STUDENT_DOMAIN, "lpu.edu.ph"}
         # Optional anti-prank list for the middle digit of a student email (empty = any digit). We do not assume what it means.
         self.campus_codes = frozenset(v.strip() for v in os.environ.get("CAMPUS_CODES", "").split(",") if v.strip())
         self.resend_seconds = int(os.environ.get("CODE_RESEND_SECONDS", "60"))
@@ -113,13 +124,13 @@ class AuthService:
                 return User.from_row(row)
         return None
 
-    def sign_in(self, session, user, lifetime=8 * 3600):
+    def sign_in(self, session, user):
         # Rotate both the authentication token and anti-forgery token after login.
         raw, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with self.db.connect() as conn:
             conn.execute("DELETE FROM sessions WHERE token_hash=?", (session["token_hash"],))
             conn.execute("INSERT INTO sessions(token_hash,user_id,csrf,expires) VALUES(?,?,?,?)",
-                         (self.digest(raw), user.id, csrf, time.time() + lifetime))
+                         (self.digest(raw), user.id, csrf, time.time() + 8 * 3600))
             self._audit(conn, user.id, "SIGNED_IN", f"Role {user.role}")
         session.update(token_hash=self.digest(raw), csrf=csrf, user_id=user.id)
         return raw
@@ -184,17 +195,35 @@ class AuthService:
             try:
                 self._send_email(email, code)
             except (OSError, smtplib.SMTPException):
-                conn.execute("DELETE FROM email_codes WHERE email=? AND purpose=? AND used=0", (email, purpose))
-                conn.commit()
+                # Restore the preceding usable code if replacement delivery fails.
+                conn.rollback()
                 raise DomainError("We could not send the email. Please try again in a few minutes.", 503) from None
             return None
         return code if self.demo_mode else None
 
     def _send_email(self, email, code):
-        msg = code_email(email, code, subject="Your LyFind code", heading="Your sign-in code",
-                         intro="Use this code to continue to LyFind.", instructions="Enter the code on the page where you requested it.",
-                         expiry=f"{self.code_minutes} minutes", security_note="If you did not request this code, ignore this email.")
-        msg["From"] = os.environ["SMTP_FROM"]
+        msg = EmailMessage()
+        msg["Subject"] = "Your LyFind code"
+        msg["From"], msg["To"] = os.environ["SMTP_FROM"], email
+        msg.set_content(f"Your LyFind code is {code}.\nIt works once and expires in {self.code_minutes} minutes.\n"
+                        "If you did not ask for it, you can ignore this email. Never share this code.")
+        # Plain text remains available for mail clients that do not render HTML.
+        from html import escape
+        safe_code = escape(str(code))
+        minutes = int(self.code_minutes)
+        msg.add_alternative(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;background:#f5f5f5;color:#202020;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#fff;border:1px solid #e5e5e5;border-radius:28px;">
+<tr><td style="padding:32px 28px;">
+<div style="font-size:25px;font-weight:800;letter-spacing:-1px;margin-bottom:32px;"><span style="color:#7b263c;">Ly</span>Find<span style="color:#edb919;">.</span></div>
+<h1 style="font-size:24px;line-height:1.3;letter-spacing:-.5px;margin:0 0 12px;">Your verification code</h1>
+<p style="font-size:15px;line-height:1.6;color:#666;margin:0 0 24px;">Enter this code in LyFind to continue.</p>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:20px 12px;background:#f5f5f5;border:1px solid #e5e5e5;border-radius:999px;font-family:Consolas,Monaco,monospace;font-size:32px;letter-spacing:6px;font-weight:bold;color:#202020;">{safe_code}</td></tr></table>
+<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#666;">Expires in {minutes} minutes. Use the newest code if you request another. Never share your code.</p>
+<p style="margin:24px 0 0;padding-top:20px;border-top:1px solid #eee;font-size:12px;line-height:1.6;color:#767676;">Didn't request this? Ignore this email.<br>LyFind · LPU Cavite</p>
+</td></tr></table></td></tr></table></body></html>""", subtype="html")
         host, port = os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", "587"))
         try:
             import certifi
@@ -209,8 +238,7 @@ class AuthService:
             if os.environ.get("SMTP_SSL", "0") != "1":
                 client.starttls(context=context)
             if os.environ.get("SMTP_USER"):
-                from lyfind.configuration import smtp_password
-                client.login(os.environ["SMTP_USER"], smtp_password())
+                client.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
             client.send_message(msg)
 
     def _check_code(self, conn, email, purpose, code, ip):
@@ -242,7 +270,7 @@ class AuthService:
         (a professor may be) gets a friendly format message instead."""
         domain = email.rsplit("@", 1)[-1]
         row = conn.execute("SELECT * FROM roster WHERE lower(email)=?", (email,)).fetchone()
-        if domain == STUDENT_DOMAIN and not row and not self.student_number_of(email):
+        if domain == STUDENT_DOMAIN and STUDENT_DOMAIN in self.school_domains and not row and not self.student_number_of(email):
             raise DomainError(FORMAT_ERROR, 400, field="email")
         if row:
             return dict(row) if row["active"] else None
@@ -260,9 +288,8 @@ class AuthService:
 
     def request_school_code(self, email, ip="local"):
         email = str(email or "").strip().lower()
-        if (not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254
-                or (email.rsplit('@',1)[-1] != STUDENT_DOMAIN and not (self.demo_mode and email.endswith('@example.test')))):
-            raise DomainError("Use your @lpunetwork.edu.ph school email.", 400, field="email")
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
+            raise DomainError("Enter your school email (@lpunetwork.edu.ph).", 400, field="email")
         if not self.can_send_codes:
             raise DomainError("Email sign-in is not set up yet. Contact the CSA office.", 503)
         code = None
@@ -309,10 +336,16 @@ class AuthService:
             token = self._issue_code(conn, email, "school", secrets.token_urlsafe(32))
             conn.commit()
         return {"email": email, "setup_token": token, "name": (entry.get("name") or "").strip(),
+                "student_number": self._school_number(email, entry),
                 "expires_in": self.code_minutes * 60}
 
+    def _school_number(self, email, entry):
+        parsed = self.student_number_of(email) if entry.get("role") == "student" else ""
+        stored = entry.get("student_number") or ""
+        return parsed or student_number(f"{stored}@{STUDENT_DOMAIN}")
+
     def set_school_password(self, email, token, password, confirm=None, name="", ip="local",
-                            first_name="", middle_name="", last_name="", suffix="", phone=""):
+                            first_name="", middle_name="", last_name="", suffix="", phone="", account_number=""):
         """Create the student or professor account once the emailed code has been checked."""
         email, token = str(email or "").strip().lower(), str(token or "").strip()
         password = str(password or "")
@@ -342,8 +375,7 @@ class AuthService:
                 conn.commit()
                 raise DomainError("This email already has an account. Sign in with your email and password.", 400, field="email")
             role = entry.get("role", "student")
-            parsed = self.student_number_of(email)
-            number = parsed or (entry.get("student_number") or "") if role == "student" else ""
+            number = require_account_number(self._school_number(email, entry) or account_number)
             if row:
                 user_id = row["id"]
                 conn.execute("UPDATE users SET first_name=?, middle_name=?, last_name=?, suffix=?, role=?, password_hash=?, email_verified=1, student_number=?, phone=? WHERE id=?",
@@ -362,15 +394,16 @@ class AuthService:
             return User.from_row(row)
 
     def staff_login(self, email, password, ip="local"):
-        return self._password_login(email, password, {"admin"}, ip)
+        return self._password_login(email, password, STAFF_ROLES, ip)
 
     def password_login(self, email, password, ip="local"):
         """Email and password for every role. Staff and public accounts share one form."""
-        return self._password_login(email, password, {"admin", "student", "professor", "guest"}, ip)
+        return self._password_login(email, password, STAFF_ROLES | {"student", "professor", "guest"}, ip)
 
     def _password_login(self, email, password, roles, ip="local"):
         email = str(email).strip().lower()
         error, user_id, status = None, None, 401
+        fields = None
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if self._count(conn, "login:ip:" + ip, 900) >= 40:
@@ -390,6 +423,10 @@ class AuthService:
                                  (email, failures, time.time() + 900 if failures >= 5 else 0))
                     conn.execute("INSERT INTO rate_events(bucket,at) VALUES(?,?)", ("login:ip:" + ip, time.time()))
                     error = "That email or password is not right. Check both and try again."
+                    fields = {
+                        "email": "Check the spelling and domain of your email address.",
+                        "password": "Re-enter your password and check Caps Lock.",
+                    }
                 elif row["blocked"]:
                     error, status = "We could not sign you in. Contact the CSA office.", 403
                 elif not row["email_verified"]:
@@ -399,7 +436,7 @@ class AuthService:
                     user_id = row["id"]
             conn.commit()
         if error:
-            raise DomainError(error, status)
+            raise DomainError(error, status, fields=fields)
         return self.get_user(user_id)
 
     def is_school_email(self, email):
@@ -414,7 +451,7 @@ class AuthService:
         email = str(email or "").strip().lower()
         problems = {}
         if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
-            problems["email"] = "Enter a valid email address, like you@example.com."
+            problems["email"] = "Enter a valid email address."
         elif self.is_school_email(email):
             problems["email"] = ("That is a school email. Students and professors open an account with a code sent to "
                                  "that email, then choose a password. After that, sign in with the email and password.")
@@ -568,181 +605,25 @@ class AuthService:
             raise DomainError("Sign in with an approved university Microsoft account.", 403)
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            roster = conn.execute("SELECT * FROM roster WHERE lower(email)=?", (email,)).fetchone()
-            if roster and not roster["active"]:
-                raise DomainError("This account cannot access the university dashboard.", 403)
             row = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
             if row:
                 if row["role"] not in ("student", "professor") or not row["active"] or row["blocked"]:
                     raise DomainError("This account cannot access the university dashboard.", 403)
                 uid = row["id"]
             else:
-                role = roster["role"] if roster and roster["role"] in ("student", "professor") else "student"
-                derived = self.student_number_of(email)
-                number = (derived or (roster["student_number"] if roster else "")) if role == "student" else ""
-                first, middle, last, suffix = split_display_name(claims.get("name") or (roster["name"] if roster else "") or email)
+                first, middle, last, suffix = split_display_name(claims.get("name", email))
                 uid = conn.execute(
-                    "INSERT INTO users(first_name,middle_name,last_name,suffix,email,role,password_hash,student_number) VALUES(?,?,?,?,?,?,?,?)",
-                    (first, middle, last, suffix, email, role, "", number)).lastrowid
+                    "INSERT INTO users(first_name,middle_name,last_name,suffix,email,role,password_hash) VALUES(?,?,?,?,?,?,?)",
+                    (first, middle, last, suffix, email, "student", "")).lastrowid
         return self.get_user(uid)
-
-    # ---- self-service password reset via one-time email code --------------------------------------
-    def request_password_reset(self, email, ip="local"):
-        email = str(email or "").strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
-            raise DomainError("Enter the email address for your account.", 400, field="email")
-        if not self.can_send_codes:
-            raise DomainError("Email delivery is not set up yet. Visit the CSA office with a valid ID.", 503)
-        email_limit, ip_limit, window, busy = self._code_caps()
-        with self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._hit(conn, "code:ip:" + ip, ip_limit, window, busy)
-            self._hit(conn, "code:email:" + email, email_limit, window, busy)
-            conn.commit()
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
-            if not row or (not self.demo_mode and email.endswith("@example.test")):
-                conn.commit()
-                raise DomainError("No password account was found for that email.", 404, field="email")
-            if row["role"] == "admin":
-                conn.commit()
-                raise DomainError("CSA staff passwords must be reset by another administrator.", 403, field="email")
-            if not row["active"] or row["blocked"]:
-                conn.commit()
-                raise DomainError("This account cannot reset its password. Contact the CSA office.", 403, field="email")
-            if not row["password_hash"]:
-                conn.commit()
-                raise DomainError("This account does not have a password yet. Use Sign up or Guest email code instead.", 400, field="email")
-            self._cooldown(conn, email, "reset")
-            code = self._issue_code(conn, email, "reset")
-            shown = self._deliver(conn, email, code, "reset")
-            conn.commit()
-        result = {"email": email, "expires_in": self.code_minutes * 60, "resend_in": self.resend_seconds}
-        if shown:
-            result["demo_code"] = shown
-        return result
-
-    def verify_password_reset(self, email, code, ip="local"):
-        email, code = str(email or "").strip().lower(), re.sub(r"\D", "", str(code or ""))
-        if len(code) != 6:
-            raise DomainError("Enter the 6 digits from your email.", 400, field="code")
-        with self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._check_code(conn, email, "reset", code, ip)
-            row = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
-            if not row or row["role"] not in ("student", "professor", "guest") or not row["active"] or row["blocked"]:
-                conn.commit()
-                raise DomainError(DENIED, 403)
-            token = self._issue_code(conn, email, "reset", secrets.token_urlsafe(32))
-            conn.commit()
-        return {"email": email, "setup_token": token, "expires_in": self.code_minutes * 60}
-
-    def finish_password_reset(self, email, token, password, confirm=None, ip="local"):
-        email, token = str(email or "").strip().lower(), str(token or "").strip()
-        password = str(password or "")
-        if not token:
-            raise DomainError("That code has expired or was already used. Ask for a new code.", 401)
-        with self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
-            if not row or row["role"] not in ("student", "professor", "guest") or not row["active"] or row["blocked"]:
-                conn.commit()
-                raise DomainError(DENIED, 403)
-            problems = {}
-            weak = first_problem(password, row["name"] or "", email)
-            if weak:
-                problems["password"] = weak
-            if confirm is not None and str(confirm) != password:
-                problems["confirm"] = "The two passwords are not the same."
-            if problems:
-                conn.commit()
-                raise DomainError(next(iter(problems.values())), 400, fields=problems)
-            self._check_code(conn, email, "reset", token, ip)
-            conn.execute("UPDATE users SET password_hash=?, email_verified=1 WHERE id=?", (hash_password(password), row["id"]))
-            conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
-            conn.execute("DELETE FROM login_limits WHERE identity=?", (email,))
-            self._audit(conn, row["id"], "PASSWORD_RESET", "Password reset with a verified email code")
-            conn.commit()
-            user_id = row["id"]
-        return self.get_user(user_id)
 
     def demo_login(self, role):
         if not self.demo_mode:
             raise DomainError("Demonstration access is disabled.", 404)
-        if not isinstance(role, str) or role not in {"admin", "student", "student2", "professor", "guest"}:
+        if role not in STAFF_ROLES | {"student", "professor", "guest"}:
             raise DomainError("Choose a valid demonstration role.")
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM users WHERE email=?", (f"demo.{role}@example.test",)).fetchone()
         if not row or not row["active"] or row["blocked"]:
             raise DomainError("This demonstration account is unavailable.", 403)
         return User.from_row(row)
-
-    def has_admin(self):
-        with self.db.connect() as conn:
-            return conn.execute("SELECT 1 FROM users WHERE role='admin' AND email NOT LIKE '%@example.test'").fetchone() is not None
-
-    def setup_first_admin(self, data):
-        display, first, middle, last, suffix, errors = person_name(name=data.get('name', ''))
-        email = str(data.get('email', '')).strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-            errors['email'] = 'Enter a valid CSA email.'
-        password = data.get('password', '')
-        weak = first_problem(password, display, email, minimum=12)
-        if weak:
-            errors['password'] = weak
-        if password != data.get('confirm'):
-            errors['confirm'] = 'The passwords do not match.'
-        if errors:
-            raise DomainError(next(iter(errors.values())), fields=errors)
-        with self.db.connect() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            if conn.execute("SELECT 1 FROM users WHERE role='admin' AND email NOT LIKE '%@example.test'").fetchone():
-                raise DomainError('A CSA administrator has already been created.', 409)
-            uid = conn.execute("INSERT INTO users(first_name,middle_name,last_name,suffix,email,role,password_hash) VALUES(?,?,?,?,?,'admin',?)",
-                               (first, middle, last, suffix, email, hash_password(password))).lastrowid
-            self._audit(conn, uid, 'ADMIN_CREATED', 'First CSA administrator created')
-            return User.from_row(conn.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone())
-
-    def request_guest_code(self, email, ip='local'):
-        email, errors = self._guest_email(email)
-        if errors:
-            raise DomainError(next(iter(errors.values())), fields=errors)
-        if not self.can_send_codes:
-            raise DomainError('Guest email delivery is unavailable. Contact CSA for help signing in.', 503)
-        with self.db.connect() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT * FROM users WHERE lower(email)=?', (email,)).fetchone()
-            if row and row['role'] != 'guest':
-                raise DomainError('Use LPU or CSA sign-in for this account.', 403)
-            if row and (not row['active'] or row['blocked']):
-                raise DomainError('This account cannot sign in. Contact CSA.', 403)
-            email_limit, ip_limit, window, busy = self._code_caps()
-            self._hit(conn, 'code:ip:' + ip, ip_limit, window, busy)
-            self._hit(conn, 'code:email:' + email, email_limit, window, busy)
-            conn.commit()
-            conn.execute('BEGIN IMMEDIATE')
-            self._cooldown(conn, email, 'signup')
-            code = self._issue_code(conn, email, 'signup')
-            shown = self._deliver(conn, email, code, 'signup')
-        return dict(email=email, expires_in=self.code_minutes*60, resend_in=self.resend_seconds,
-                    **({'demo_code': shown} if shown else {}))
-
-    def verify_guest_code(self, email, code, ip='local'):
-        email, errors = self._guest_email(email)
-        if errors:
-            raise DomainError(next(iter(errors.values())), fields=errors)
-        if not re.fullmatch(r'[0-9]{6}', str(code)):
-            raise DomainError('Enter the six digits from your email.', field='code')
-        with self.db.connect() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            self._check_code(conn, email, 'signup', code, ip)
-            row = conn.execute('SELECT * FROM users WHERE lower(email)=?', (email,)).fetchone()
-            if row and (row['role'] != 'guest' or not row['active'] or row['blocked']):
-                raise DomainError('This account cannot use Guest access.', 403)
-            if row is None:
-                uid = conn.execute("INSERT INTO users(email,role,first_name,last_name,email_verified) VALUES(?,'guest','Guest','Visitor',1)", (email,)).lastrowid
-                self._audit(conn, uid, 'ACCOUNT_CREATED', 'Guest email verified')
-            else:
-                uid = row['id']
-                conn.execute('UPDATE users SET email_verified=1 WHERE id=?', (uid,))
-            return User.from_row(conn.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone())

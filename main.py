@@ -42,18 +42,18 @@ def use_project_python():
 
 def main():
     use_project_python()
-    setup_key = os.environ.pop('REUNITE_DESKTOP_SETUP_KEY', None)
-    launch_id = os.environ.pop('REUNITE_DESKTOP_LAUNCH_ID', None)
-    if os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
-        load_environment(Path(os.environ['LOCALAPPDATA']) / 'LyFind' / 'email.env')
     load_environment(ROOT / ".env")
     parser = argparse.ArgumentParser(description="CSA Automated Lost and Found System")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"),
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"),
                         help="Bind address. Default 0.0.0.0 lets phones/Windows on the same Wi-Fi open the site. Use 127.0.0.1 for this computer only.")
     parser.add_argument("--lan", action="store_true", help="Listen on the local network (same as --host 0.0.0.0)")
+    parser.add_argument("--open-browser", action="store_true", help="Open the website in your default external browser when ready")
     parser.add_argument("--database", default=None, help="Override the database path")
-    parser.add_argument("--demo", action="store_true", help="Open the isolated classroom workspace")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument('--mysql', action='store_true', help='Use the configured MySQL database (requires completed migration)')
+    storage.add_argument('--sqlite', action='store_true', help='Use the original SQLite database explicitly')
+    parser.add_argument("--demo", action="store_true", help="Run in demo mode (default unless --live is passed)")
     parser.add_argument("--live", action="store_true", help="Disable all demonstration logins and displayed email codes")
     parser.add_argument("--backup", action="store_true", help="Copy the database and uploads into data/backups/<timestamp>/ and exit")
     parser.add_argument("--check-db", action="store_true", help="Run SQLite integrity and foreign-key checks and exit")
@@ -73,16 +73,34 @@ def main():
                 print("  Install requirements/live.txt for the Microsoft SDK.")
         print("This checks local settings only; live service verification is still required.")
         return
-    demo = args.demo and not args.live and not args.create_admin
+    demo = not args.live and (args.demo or os.environ.get("DEMO_MODE", "1") == "1") and not args.create_admin
     database_path = Path(args.database) if args.database else ROOT / "data" / ("demo.sqlite3" if demo else "csa.sqlite3")
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    upload_dir = ROOT / 'data' / ('test-uploads' if demo else 'uploads')
-    if demo and (args.database or args.host != '127.0.0.1' or args.lan):
-        parser.error('The testing workspace uses its own database on localhost.')
-    if not demo and database_path.resolve() == (ROOT / 'data/demo.sqlite3').resolve():
-        parser.error('Use the testing workspace to open the demo database.')
+    activation = ROOT / 'data' / 'mysql-active.json'
+    use_mysql = args.mysql or (activation.exists() and not args.sqlite and not args.database)
+    if args.mysql and args.database:
+        raise SystemExit('--database selects a SQLite file; use --mysql without --database.')
+    if use_mysql:
+        from lyfind.mysql_database import MySQLDatabase
+        db = MySQLDatabase.from_file(ROOT / 'data' / 'mysql-connection.json')
+        db.initialize()
+        with db.connect() as conn:
+            migrated = conn._raw_execute('SELECT 1 FROM `lyfind_migration` LIMIT 1').fetchone()
+        if not migrated:
+            raise SystemExit('Finish the MySQL data migration before starting the website with --mysql.')
+        if args.reset_demo:
+            raise SystemExit('--reset-demo is available only for SQLite; MySQL data is never reset by this command.')
+        if args.check_db:
+            result = db.check()
+            print('MySQL database check: ' + ('OK' if result['ok'] else 'PROBLEMS FOUND'))
+            for problem in result['problems']:
+                print(problem)
+            raise SystemExit(0 if result['ok'] else 1)
+        if args.backup:
+            print('Backup saved to ' + str(db.backup(ROOT / 'data/uploads', ROOT / 'data/backups')))
+            return
     backups = ROOT / "data" / "backups"
-    if args.backup or args.check_db or args.reset_demo:
+    if not use_mysql and (args.backup or args.check_db or args.reset_demo):
         from lyfind.maintenance import backup, reset_demo, server_answering
         if args.check_db or args.backup:
             if not database_path.exists():
@@ -95,7 +113,7 @@ def main():
                 print("  " + problem)
             raise SystemExit(0 if result["ok"] else 1)
         if args.backup:
-            print("Backup saved to " + str(backup(database_path, upload_dir, backups)))
+            print("Backup saved to " + str(backup(database_path, ROOT / "data" / "uploads", backups)))
             return
         if not demo or database_path.name != "demo.sqlite3":
             raise SystemExit("--reset-demo only works on the demo database (data/demo.sqlite3), never on live data.")
@@ -107,39 +125,25 @@ def main():
                 raise SystemExit("Add --yes to confirm. A backup is saved first.")
             if input("This wipes the demo data and creates fresh sample records (a backup is saved first). Type yes: ").strip().lower() != "yes":
                 raise SystemExit("Nothing was changed.")
-        made = reset_demo(database_path, upload_dir, backups)
+        made = reset_demo(database_path, ROOT / "data" / "uploads", backups)
         print("Demo data reset." + (" Backup saved to " + str(made) if made else ""))
         return
-    db = Database(database_path)
-    db.initialize()
+    if not use_mysql:
+        db = Database(database_path)
+        db.initialize()
     if args.create_admin:
-        create_admin(db, input("Staff email: ").strip(), input("Full name: ").strip(), getpass.getpass("Password (12+ characters): "))
+        create_admin(db, input("Staff email: ").strip(), input("Full name: ").strip(), getpass.getpass("Password (8–20 characters): "))
         print("Administrator created. Start the application with --live.")
         return
-    if demo:
+    if demo and not use_mysql:
         from lyfind.seed import ensure_demo_passwords, ensure_demo_roster, seed_demo
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        from lyfind.storage import resolve_upload
-        with db.connect() as conn:
-            for row in conn.execute('SELECT path FROM uploads'):
-                source = resolve_upload(ROOT / 'data/uploads', row['path'])
-                target = resolve_upload(upload_dir, row['path'])
-                if source.is_file() and not target.exists():
-                    import shutil
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source, target)
-        seed_demo(db, upload_dir)
+        seed_demo(db, ROOT / "data" / "uploads")
         ensure_demo_passwords(db)
         ensure_demo_roster(db)
-        with db.connect() as conn:
-            conn.execute("INSERT INTO users(email,role,first_name,last_name,password_hash) VALUES(?,'student','Jamie','Flores',?) ON CONFLICT(email) DO NOTHING",
-                         ('demo.student2@example.test',hash_password('DemoOnly!2026')))
-            conn.execute("UPDATE users SET password_hash=? WHERE email='demo.student2@example.test' AND (password_hash IS NULL OR password_hash='')",
-                         (hash_password('DemoOnly!2026'),))
     from lyfind.web import Application, serve
+    print('Database backend: ' + ('MySQL / csa_lost_found' if use_mysql else 'SQLite'), flush=True)
     host = "0.0.0.0" if args.lan else args.host
-    serve(Application(db, ROOT, demo_mode=demo, upload_dir=upload_dir,
-                      setup_key=setup_key if host == '127.0.0.1' else None, launch_id=launch_id), host, args.port)
+    serve(Application(db, ROOT, demo_mode=demo), host, args.port, open_browser=args.open_browser)
 
 
 if __name__ == "__main__":

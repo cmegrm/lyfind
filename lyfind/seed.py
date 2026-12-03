@@ -49,12 +49,16 @@ def ensure_demo_roster(db):
     """The sample student and professor may sign in with a school email code. Others need CSA to add them."""
     with db.connect() as conn:
         conn.execute("DELETE FROM roster WHERE lower(email)='2025-2-01345@lpunetwork.edu.ph'")
-        for email, name, role, number in (("demo.student@example.test", "Maria Santos", "student", "2025-2-00001"),
-                                          ("demo.professor@example.test", "Prof. Daniel Cruz", "professor", ""),
+        for email, name, role, number in (("demo.student@example.test", "Maria Santos", "student", "2025-02-00001"),
+                                          ("demo.professor@example.test", "Prof. Daniel Cruz", "professor", "2025-02-48317"),
                                           ("2000-9-99999@lpunetwork.edu.ph", "Sample Student", "student", "2000-9-99999"),
-                                          ("d.cruz@lpu.edu.ph", "Sample Professor", "professor", "")):
+                                          ("d.cruz@lpu.edu.ph", "Sample Professor", "professor", "2023-02-71046")):
             conn.execute("INSERT OR IGNORE INTO roster(email,name,student_number,role) VALUES(?,?,?,?)", (email, name, number, role))
-        conn.execute("UPDATE users SET student_number='2025-2-00001' WHERE email='demo.student@example.test' AND student_number=''")
+            conn.execute("UPDATE roster SET student_number=? WHERE email=? AND student_number IN ('', '2025-2-00001')", (number, email))
+        for role, number in (("student", "2025-02-00001"), ("professor", "2025-02-48317"),
+                             ("staff", "2024-02-32659"), ("admin", "2022-02-90174")):
+            conn.execute("UPDATE users SET student_number=? WHERE email=? AND student_number IN ('', '2025-2-00001')",
+                         (number, f"demo.{role}@example.test"))
 
 
 DEMO_IMAGES = Path(__file__).resolve().parents[1] / "demo_images"
@@ -65,6 +69,10 @@ def seed_demo(db, upload_dir):
     upload_dir = Path(upload_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM users WHERE email='demo.staff@example.test'").fetchone():
+            conn.execute("INSERT INTO users(email,role,password_hash,first_name,last_name) VALUES(?,?,?,?,?)",
+                         ("demo.staff@example.test", "staff", hash_password(DEMO_PASSWORD), "Jamie", "Cruz"))
         if conn.execute("SELECT 1 FROM users WHERE email='demo.admin@example.test'").fetchone():
             return
         users = {}

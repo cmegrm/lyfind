@@ -206,11 +206,13 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(DomainError):
             self.item(found_report_id=report["id"])
 
-    def test_guest_cannot_report_found_or_perform_staff_actions(self):
-        with self.assertRaises(DomainError):
-            self.service.create_found_report(self.guest, dict(
-                category="keys", description="Keys with a yellow tag", place="Gate 1",
-                date_found=self.today, where_now="security"))
+    def test_guest_can_report_found_but_has_no_staff_permission(self):
+        report = self.service.create_found_report(self.guest, dict(
+            category="keys", description="Keys with a yellow tag", place="Gate 1", color="Gold", brand_choice="unknown",
+            date_found=self.today, time_found="Morning", where_now="security"))
+        self.assertEqual(report["finder_id"], self.guest.id)
+        self.assertEqual((report["color"], report["time_found"], report["where_now"]), ("Gold", "Morning", "security"))
+        self.assertEqual(report["turn_in_deadline"], self.today)  # no turn-in day is needed when security has it
         self.assertEqual(self.report(self.guest)["owner_id"], self.guest.id)
         with self.assertRaises(DomainError):
             self.service.manage_staff(self.guest, {"action": "create"})
@@ -273,6 +275,71 @@ class WorkflowTests(unittest.TestCase):
                                      answers={"details": "also mine"}, consent=True))
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 1)
+
+    def test_hidden_report_cannot_start_new_claim_and_unhide_restores_invitation(self):
+        report, item = self.report(), self.item()
+        self.confirm(report, item)
+        submission = dict(item_id=item["id"], report_id=report["id"],
+                          answers={"details": "green label"}, consent=True)
+        self.service.review_report(self.admin, {"id": report["id"], "kind": "lost",
+                                               "action": "hide", "reason": "Needs review"})
+        self.assertEqual(self.service.dashboard(self.student)["matches"], [])
+        with self.assertRaises(DomainError) as caught:
+            self.service.submit_claim(self.student, submission)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(self.service.dashboard(self.student)["claims"], [])
+        self.service.review_report(self.admin, {"id": report["id"], "kind": "lost", "action": "unhide"})
+        self.assertTrue(self.service.dashboard(self.student)["matches"][0]["can_claim"])
+        self.assertEqual(self.service.submit_claim(self.student, submission)["status"], "step1_pending")
+
+    def test_simultaneous_handover_creates_one_release_and_one_audit_event(self):
+        claim = self.verified_claim()
+        self.service.approve_claim(self.admin, claim["id"], self.evidence(claim["id"]))
+
+        def hand_over():
+            try:
+                return self.service.release_item(self.admin, claim["id"])["status"]
+            except DomainError:
+                return "refused"
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(lambda _: hand_over(), range(2)))
+        self.assertCountEqual(outcomes, ["released", "refused"])
+        self.assertEqual(self.row("items", claim["item_id"])["status"], "released")
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='ITEM_RELEASED'").fetchone()[0], 1)
+
+    def test_duplicate_report_hint_is_staff_only_and_preserves_report_ids(self):
+        first, second = self.report(), self.report()
+        self.assertNotEqual(first["id"], second["id"])
+        staff = self.service.dashboard(self.admin)["reports"]
+        self.assertTrue(all(row["possible_duplicates"] == 1 for row in staff))
+        owner = self.service.dashboard(self.student)["reports"]
+        self.assertEqual(len(owner), 2)
+        self.assertFalse(any("possible_duplicates" in row for row in owner))
+
+    def test_cancellation_and_handover_are_mutually_exclusive(self):
+        claim = self.verified_claim()
+        self.service.approve_claim(self.admin, claim["id"], self.evidence(claim["id"]))
+
+        def action(operation):
+            try:
+                return operation(self.admin, claim["id"])["status"]
+            except DomainError:
+                return "refused"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(action, [self.service.claims.cancel, self.service.release_item]))
+        self.assertIn("refused", outcomes)
+        final = self.row("claims", claim["id"])
+        self.assertIn(final["status"], {"canceled", "released"})
+        self.assertIn(final["status"], outcomes)
+        item = self.row("items", claim["item_id"])
+        self.assertEqual(item["status"], "released" if final["status"] == "released" else "available")
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE action IN ('CLAIM_CANCELED','ITEM_RELEASED')"
+            ).fetchone()[0], 1)
 
     def test_simultaneous_claim_submissions_reserve_item_once(self):
         report, item = self.report(), self.item()
@@ -474,7 +541,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_reports WHERE description=?", (details["description"],)).fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT status FROM desk_holds WHERE guest_email=?", (email,)).fetchone()[0], "waiting")
         checked = auth.verify_signup(email, sent["code"])
-        visitor = auth.finish_guest(email, checked["setup_token"], "BlueKettle42!", "BlueKettle42!",
+        visitor = auth.finish_guest(email, checked["setup_token"], "blue kettle 42", "blue kettle 42",
                                     first_name="Desk", last_name="Visitor")
         self.assertEqual(self.service.claim_desk_holds(visitor), 1)
         with self.db.connect() as conn:
@@ -507,12 +574,10 @@ class DomainAndMatchingTests(unittest.TestCase):
         professor = Professor(2, "Professor", "professor@example.test")
         guest = Guest(3, "Guest", "guest@example.test")
         admin = CSAAdministrator(4, "CSA", "csa@example.test")
-        for user in (student, professor):
+        for user in (student, professor, guest):
             require_permission(user, "report_found")
         with self.assertRaises(DomainError):
             require_permission(admin, "report_found")
-        with self.assertRaises(DomainError):
-            require_permission(guest, "report_found")
         require_permission(admin, "approve_claim")
         with self.assertRaises(DomainError):
             require_permission(student, "approve_claim")
@@ -552,13 +617,18 @@ class DomainAndMatchingTests(unittest.TestCase):
         report = dict(category="electronics", description="headphones", color="black", brand="Acme",
                       place="Library", date_lost="2026-01-01")
         item = dict(report, date_found="2026-01-02", photo_path="fixture.png")
+        without_photo = service.evaluate(report, item)
+        self.assertNotEqual(without_photo['level'], 'strong')
+        self.assertLess(without_photo['total'], 80)
+        report = dict(report, photo_path="owner-fixture.png")
         score, level = service.compare(report, item)
         self.assertEqual(level, "strong")
         self.assertGreaterEqual(score, 85)
+        report.pop('photo_path')
         score, level = service.compare(report, dict(item, color="red", brand="Other"))
         self.assertEqual(level, "possible")  # colour and brand contradict, so it cannot be Strong
         self.assertLessEqual(score, 69)
-        # If the place differs as well, an identical photo is not enough: the pair drops below 60 and is hidden.
+        # Without an owner photo, conflicting color, brand, and place drop this pair below 60.
         score, level = service.compare(report, dict(item, color="red", brand="Other", place="Other"))
         self.assertEqual(level, "hidden")
         self.assertLess(score, 60)

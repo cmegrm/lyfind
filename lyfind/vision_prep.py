@@ -9,6 +9,16 @@ import math
 from PIL import Image, ImageFilter, ImageOps
 
 
+def read_photo(path):
+    """Decode a bounded, correctly oriented copy without modifying the upload."""
+    with Image.open(path) as picture:
+        if picture.format not in {"JPEG", "MPO", "PNG", "WEBP"}:
+            raise ValueError("Unsupported matching image format.")
+        if picture.width * picture.height > 25_000_000:
+            raise ValueError("Matching image exceeds 25 megapixels.")
+        return ImageOps.exif_transpose(picture).convert("RGB")
+
+
 def brightness(picture):
     """Average lightness from 0 to 1."""
     gray = picture.convert("L")
@@ -27,7 +37,7 @@ def even_light(picture):
     return ImageOps.autocontrast(rgb, cutoff=1)
 
 
-def photo_views(picture, size=256):
+def photo_views(picture, size=256, *, extended=True):
     """Full, center, lower, isolated subject, then a mirrored full frame.
 
     Worn items (a shoe on a foot) sit low in the frame. Office photos are often
@@ -40,8 +50,9 @@ def photo_views(picture, size=256):
     views = [rgb]
     views.append(rgb.crop((int(width * 0.25), int(height * 0.25), int(width * 0.75), int(height * 0.75))))
     views.append(rgb.crop((int(width * 0.08), int(height * 0.32), int(width * 0.92), height)))
-    views.append(isolate_subject(rgb))
-    views.append(ImageOps.mirror(rgb))
+    if extended:
+        views.append(isolate_subject(rgb))
+        views.append(ImageOps.mirror(rgb))
     return views
 
 

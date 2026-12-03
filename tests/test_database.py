@@ -72,6 +72,33 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual((report["flagged"], report["hidden"], report["description"]), (0, 0, "Old bag"))
         self.assertTrue(legacy.check()["ok"])
 
+    def test_v13_upgrade_preserves_users_references_and_sequence(self):
+        from lyfind.database import SCHEMA
+
+        old = Database(self.root / "v13.sqlite3")
+        legacy = SCHEMA.read_text().split("CREATE TABLE IF NOT EXISTS submission_receipts")[0]
+        legacy = legacy.replace("'guest','staff','admin'", "'guest','admin'")
+        with old.connect() as conn:
+            conn.executescript(legacy + "PRAGMA user_version=13;")
+            conn.execute("INSERT INTO users(id,email,role,first_name) VALUES(7,'admin@example.test','admin','Reyes')")
+            conn.execute("UPDATE sqlite_sequence SET seq=20 WHERE name='users'")
+            conn.execute("INSERT INTO audit_logs(actor_id,action,detail) VALUES(7,'CREATED','Fixture')")
+            conn.execute("INSERT INTO lost_reports(owner_id,category,description,place,date_lost) VALUES(7,'bags','Fixture','Library','2026-01-01')")
+        old.initialize()
+        old.initialize()
+        with old.connect() as conn:
+            self.assertEqual(tuple(conn.execute("SELECT id,role,name FROM users").fetchone()), (7, "admin", "Reyes"))
+            self.assertEqual(conn.execute("SELECT owner_id FROM lost_reports").fetchone()[0], 7)
+            self.assertEqual(conn.execute("SELECT actor_id FROM audit_logs").fetchone()[0], 7)
+            cursor = conn.execute("INSERT INTO users(email,role) VALUES('staff@example.test','staff')")
+            self.assertEqual(cursor.lastrowid, 21)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        backups = list((self.root / "backups" / "schema_migrations").glob("*/v13.sqlite3"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(Database(backups[0]).check()["schema_version"], 13)
+        self.assertEqual(backups[0].parent.stat().st_mode & 0o077, 0)
+
     def test_display_name_follows_the_name_parts(self):
         with self.db.connect() as conn:
             user_id = conn.execute(
@@ -134,7 +161,7 @@ class DatabaseTests(unittest.TestCase):
         fresh = Database(db_path)
         with fresh.connect() as conn:
             emails = {r[0] for r in conn.execute("SELECT email FROM users")}
-            self.assertEqual(emails, {f"demo.{r}@example.test" for r in ("admin", "student", "professor", "guest")})
+            self.assertEqual(emails, {f"demo.{r}@example.test" for r in ("admin", "staff", "student", "professor", "guest")})
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM roster").fetchone()[0], 4)
         self.assertTrue(fresh.check()["ok"])
         self.assertEqual((uploads / "not-ours.txt").read_text(), "keep me")
@@ -242,7 +269,7 @@ class PersistenceAcrossRestartTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         status, result = self.request(browser, base, "/api/auth/register/finish", {
             "email": "restart@example.org", "setup_token": result["data"]["setup_token"],
-            "first_name": "Restart", "last_name": "Guest", "password": "BlueKettle42!", "confirm": "BlueKettle42!",
+            "first_name": "Restart", "last_name": "Guest", "password": "blue kettle 42", "confirm": "blue kettle 42",
         }, csrf)
         self.assertEqual(status, 200, result)
         csrf = result["data"]["csrf_token"]
@@ -266,11 +293,7 @@ class PersistenceAcrossRestartTests(unittest.TestCase):
         self.stop(server)
         # a brand-new server process on the same files
         app2, server2, base2 = self.start()
-        after = self.counts()
-        # Starting matching adds an audit entry for the run and the typed-only fallback.
-        self.assertEqual(after['audit_logs'], before['audit_logs'] + 2)
-        self.assertEqual({k:v for k,v in after.items() if k != 'audit_logs'},
-                         {k:v for k,v in before.items() if k != 'audit_logs'})
+        self.assertEqual(self.counts(), before)
         self.assertTrue(self.db.check()["ok"])
         status, data = self.request(browser, base2, "/api/dashboard")  # the same cookie still works
         self.assertEqual(status, 200)

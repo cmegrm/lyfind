@@ -1,54 +1,58 @@
 """Lost and found reports, guest desk reports, and staff review."""
-import hashlib
-import json
-import re
+from hashlib import sha256
+import os
+
+from lyfind.submissions import Submission
+from lyfind.storage import resolve_upload
 from lyfind.users import DomainError, User
 
 from .base import AuditLog, FOUND_NOW, TIMES, WorkflowBase
 
 
+def lost_extra_photo_limit():
+    try:
+        return max(0, min(3, int(os.getenv("LOST_EXTRA_PHOTO_LIMIT", "3"))))
+    except ValueError:
+        return 3
+
+
 class ReportService(WorkflowBase):
     """Lost and found reports, guest desk reports, and staff review."""
-
-    def _report_receipt(self, conn, user, kind, data):
-        key = data.get('submission_key')
-        if key is None:
-            return None, None
-        if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', key):
-            raise DomainError('Open a new report and try again.', 400)
-        payload = {k:v for k,v in data.items() if k != 'submission_key'}
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        existing = conn.execute('SELECT * FROM report_receipts WHERE user_id=? AND kind=? AND submission_key=?', (user.id,kind,key)).fetchone()
-        if existing:
-            if existing['data_hash'] != digest:
-                raise DomainError('This submission was already saved with different details. Check My reports before starting another report.', 409)
-            table = 'lost_reports' if kind == 'lost' else 'found_reports'
-            return dict(conn.execute(f'SELECT * FROM {table} WHERE id=?', (existing['report_id'],)).fetchone()), None
-        return None, (key, digest)
-
-    @staticmethod
-    def _save_report_receipt(conn, user, kind, report_id, receipt):
-        if receipt:
-            conn.execute('INSERT INTO report_receipts(user_id,kind,submission_key,data_hash,report_id) VALUES(?,?,?,?,?)', (user.id,kind,*receipt,report_id))
 
     def create_lost_report(self, user, data):
         user = self._guard(user, "report_lost")
         values = self._lost_details(data)
+        selected = data.get("extra_photo_ids", [])
+        limit = lost_extra_photo_limit()
+        if not isinstance(selected, list) or len(selected) > limit:
+            raise DomainError(f"Choose up to {limit} additional photos.", field="extra_photos")
         with self._tx() as conn:
-            saved, receipt = self._report_receipt(conn, user, 'lost', data)
-            if saved is not None:
-                return saved
+            submission = Submission(conn, user, "lost_report", data)
+            if submission.result is not None:
+                return submission.result
             self._daily_cap(conn, user, "lost")
             values["photo_id"] = self._photo(conn, user, data.get("photo_id"), "report_photo")
+            extra = [self._photo(conn, user, value, "report_photo", required=True) for value in selected]
+            if extra and values["photo_id"] is None:
+                values["photo_id"] = extra.pop(0)
+            ids = ([values["photo_id"]] if values["photo_id"] else []) + extra
+            if len(set(ids)) != len(ids):
+                raise DomainError("Choose a different photo for each view.", field="extra_photos")
+            if extra and self.upload_dir:
+                hashes = {sha256(resolve_upload(self.upload_dir, self._row(conn, "uploads", photo)["path"],
+                                                must_exist=True).read_bytes()).digest() for photo in ids}
+                if len(hashes) != len(ids):
+                    raise DomainError("These files contain the same photo. Remove the duplicate.", field="extra_photos")
             values["flagged"] = int(user.role == "guest")  # a guest's report waits for a staff check
             keys = list(values)
             cursor = conn.execute(f"INSERT INTO lost_reports(owner_id,{','.join(keys)}) VALUES({','.join('?' for _ in range(len(keys)+1))})",
                                   (user.id, *[values[k] for k in keys]))
             result = self._row(conn, "lost_reports", cursor.lastrowid)
+            conn.executemany("INSERT INTO lost_report_photos(report_id,upload_id,position) VALUES(?,?,?)",
+                             ((result["id"], photo, position) for position, photo in enumerate(extra, 1)))
             AuditLog(conn).record(user, "LOST_REPORT_CREATED", f"Report {result['id']}")
-            self._save_report_receipt(conn, user, 'lost', result['id'], receipt)
-        self._run_matching_unlocked()
-        return result
+            self._run_matching(conn)
+            return submission.save(result, "id", "status")
 
     def _lost_details(self, data):
         values = {key: self._text(data, key, key in {"category", "description", "place"})
@@ -92,6 +96,11 @@ class ReportService(WorkflowBase):
                 raise DomainError("Enter the guest’s personal email.", field="guest_email")
         values = self._lost_details(data)
         with self._tx() as conn:
+            submission = Submission(conn, staff, "guest_report", data)
+            if submission.result is not None:
+                if submission.result.get("status") == "waiting":
+                    return {**submission.result, "email": email, "code_sent": False}
+                return submission.result
             values["photo_id"] = self._photo(conn, staff, data.get("photo_id"), "report_photo")
             row = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
             if row is not None:
@@ -101,22 +110,18 @@ class ReportService(WorkflowBase):
                 if owner.blocked or not owner.active:
                     raise DomainError("That guest account cannot take a new report.", field="guest_email")
                 result = self._save_guest_lost(conn, staff, owner, values)
-                immediate_result = result
-            else:
-                immediate_result = None
-            if immediate_result is None:
-                if auth is None:
-                    raise DomainError("No guest account uses that email. Ask them to sign up as Guest first, then file this report.", field="guest_email")
-                conn.execute("UPDATE desk_holds SET status='dropped' WHERE lower(guest_email)=? AND status='waiting'", (email,))
-                cursor = conn.execute(
-                    "INSERT INTO desk_holds(staff_id,guest_email,category,description,color,brand,place,date_lost,time_lost,identifying_marks,photo_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (staff.id, email, values["category"], values["description"], values["color"], values["brand"],
-                     values["place"], values["date_lost"], values["time_lost"], values["identifying_marks"], values["photo_id"]))
-                hold_id = cursor.lastrowid
-                AuditLog(conn).record(staff, "DESK_REPORT_HELD", f"Holding a lost report for {email} until they finish Guest sign-up")
-        if immediate_result is not None:
-            self._run_matching_unlocked()
-            return immediate_result
+                self._run_matching(conn)
+                return submission.save(result, "id", "status")
+            if auth is None:
+                raise DomainError("No guest account uses that email. Ask them to sign up as Guest first, then file this report.", field="guest_email")
+            conn.execute("UPDATE desk_holds SET status='dropped' WHERE lower(guest_email)=? AND status='waiting'", (email,))
+            cursor = conn.execute(
+                "INSERT INTO desk_holds(staff_id,guest_email,category,description,color,brand,place,date_lost,time_lost,identifying_marks,photo_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (staff.id, email, values["category"], values["description"], values["color"], values["brand"],
+                 values["place"], values["date_lost"], values["time_lost"], values["identifying_marks"], values["photo_id"]))
+            hold_id = cursor.lastrowid
+            AuditLog(conn).record(staff, "DESK_REPORT_HELD", f"Desk hold {hold_id}; waiting for guest sign-up")
+            submission.save({"status": "waiting", "hold_id": hold_id}, "status", "hold_id")
         code_sent = True
         try:
             auth.register(email, ip)
@@ -124,16 +129,18 @@ class ReportService(WorkflowBase):
             if error.status == 429 and "before asking for another code" in str(error):
                 code_sent = False
             elif "already exists" in str(error):
-                self._drop_hold(hold_id)
+                self._drop_hold(hold_id, submission)
                 return self.create_lost_report_for_guest(staff, data, auth, ip)
             else:
-                self._drop_hold(hold_id)
+                self._drop_hold(hold_id, submission)
                 raise
         return {"status": "waiting", "hold_id": hold_id, "email": email, "code_sent": code_sent}
 
-    def _drop_hold(self, hold_id):
+    def _drop_hold(self, hold_id, submission):
         with self._tx() as conn:
-            conn.execute("UPDATE desk_holds SET status='dropped' WHERE id=? AND status='waiting'", (hold_id,))
+            result = conn.execute("UPDATE desk_holds SET status='dropped' WHERE id=? AND status='waiting'", (hold_id,))
+            if result.rowcount:
+                submission.forget(conn)
 
     def claim_desk_holds(self, user):
         """Attach waiting desk reports once the visitor has a real Guest account. Sign-up still succeeds if this cannot."""
@@ -162,8 +169,8 @@ class ReportService(WorkflowBase):
                         continue
                     conn.execute("UPDATE desk_holds SET status='saved', report_id=? WHERE id=?", (result["id"], hold["id"]))
                     saved += 1
-            if saved:
-                self._run_matching_unlocked()
+                if saved:
+                    self._run_matching(conn)
             return saved
         except Exception:
             return 0
@@ -177,7 +184,7 @@ class ReportService(WorkflowBase):
         if row["status"] == "waiting":
             with self.db.connect() as conn:
                 person = conn.execute("SELECT * FROM users WHERE lower(email)=?", (row["guest_email"].strip().lower(),)).fetchone()
-            if person and person["role"] == "guest" and person["email_verified"] and person["active"] and not person["blocked"]:
+            if person and person["role"] == "guest" and person["password_hash"] and person["active"] and not person["blocked"]:
                 self.claim_desk_holds(User.from_row(person))
                 with self.db.connect() as conn:
                     row = conn.execute("SELECT * FROM desk_holds WHERE id=?", (row["id"],)).fetchone()
@@ -201,9 +208,9 @@ class ReportService(WorkflowBase):
         else:
             values["turn_in_deadline"] = values["date_found"]
         with self._tx() as conn:
-            saved, receipt = self._report_receipt(conn, user, 'found', data)
-            if saved is not None:
-                return saved
+            submission = Submission(conn, user, "found_report", data)
+            if submission.result is not None:
+                return submission.result
             self._daily_cap(conn, user, "found")
             values["photo_id"] = self._photo(conn, user, data.get("photo_id"), "report_photo")
             keys = list(values)
@@ -211,8 +218,7 @@ class ReportService(WorkflowBase):
                                   (user.id, *[values[k] for k in keys]))
             result = self._row(conn, "found_reports", cursor.lastrowid)
             AuditLog(conn).record(user, "FOUND_REPORT_CREATED", f"Report {result['id']}; awaiting physical turn-in")
-            self._save_report_receipt(conn, user, 'found', result['id'], receipt)
-        return result
+            return submission.save(result, "id", "status")
 
     def review_report(self, admin, data):
         """Mark a guest's report as checked, hide a spam report (kept in the database), or show it again."""
@@ -235,7 +241,6 @@ class ReportService(WorkflowBase):
                     conn.execute("DELETE FROM matches WHERE report_id=? AND status='suggested'", (row["id"],))
             names = {"checked": "REPORT_CHECKED", "hide": "REPORT_HIDDEN", "unhide": "REPORT_RESTORED"}
             AuditLog(conn).record(admin, names[action], f"{kind.title()} report {row['id']}; {reason or 'no note'}")
-            updated = self._row(conn, table, row["id"])
-        if action == "unhide" and kind == "lost":
-            self._run_matching_unlocked(admin)
-        return updated
+            if action == "unhide" and kind == "lost":
+                self._run_matching(conn, admin)
+            return self._row(conn, table, row["id"])

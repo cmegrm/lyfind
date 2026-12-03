@@ -32,7 +32,9 @@ class IconTests(unittest.TestCase):
         self.assertIn('stroke-width="2"', JS)
         self.assertIn('stroke-linecap="round"', JS)
         self.assertIn('aria-hidden="true"', JS)
-        self.assertNotIn("<svg", JS.replace(JS[JS.index("const LOGO"):JS.index("function svg(")], "").replace(JS[JS.index("function svg("):JS.index("function svg(") + 400], ""))
+        # The activity plot is a data visualization, not a navigation icon.
+        icon_source = re.sub(r'<svg class="activity-wave".*?</svg>', '', JS, flags=re.S)
+        self.assertNotIn("<svg", icon_source.replace(JS[JS.index("const LOGO"):JS.index("function svg(")], "").replace(JS[JS.index("function svg("):JS.index("function svg(") + 400], ""))
 
     def test_no_emoji_or_text_glyph_icons(self):
         self.assertIsNone(re.search("[\u2713\u2714\u2715\u2717\u00d7\u25b8\u25be\u2605\u26a0\U0001F300-\U0001FAFF]", JS))
@@ -43,7 +45,8 @@ class IconTests(unittest.TestCase):
                        'aria-label="Sign out" title="Sign out"', 'title="More actions" aria-label="More actions"', 'class="pw-toggle"'):
             self.assertIn(marker, JS)
         self.assertRegex(CSS, r"\.pw-toggle \{[^}]*width: 44px; height: 44px")
-        self.assertRegex(CSS, r"\.icon-button \{[^}]*width: 44px; height: 44px")
+        self.assertIn("--button-height: 44px", CSS)
+        self.assertRegex(CSS, r"\.icon-button \{[^}]*width: var\(--button-height\); height: var\(--button-height\)")
 
     def test_default_icon_size_and_nav_colors(self):
         self.assertRegex(CSS, r"\.ui-icon \{[^}]*width: 20px; height: 20px")
@@ -64,7 +67,7 @@ class StaffShortcutTests(unittest.TestCase):
         self.assertNotIn("Your desk at a glance.", JS)
         self.assertIn("function kpi(", JS)
         self.assertIn("Nothing is waiting", JS)
-        self.assertIn("Report for a guest", JS)
+        self.assertIn("File a guest report", JS)
         self.assertIn("watchDeskHold", JS)
         self.assertIn("/api/reports/desk-hold", JS)
         self.assertIn("queue-line desk-step", JS)
@@ -94,9 +97,10 @@ class StaffShortcutTests(unittest.TestCase):
         self.assertIn('data-wizard="next">Next</button>', JS)
 
     def test_shortcut_list_and_hint(self):
-        for text in ("Go to Dashboard", "Go to Matches", "Show shortcuts", "Keyboard shortcuts", "for shortcuts</p>", "GO_KEYS", "decideByKey", "showShortcuts", 'id="help-keys"', "shortcut-list"):
+        for text in ("Go to Dashboard", "Go to Matches", "Show shortcuts", "for shortcuts</p>", "GO_KEYS", "decideByKey", "showShortcuts", 'id="help-keys"', "shortcut-list"):
             self.assertNotIn(text, JS)
             self.assertNotIn(text, CSS)
+        self.assertIn("Keyboard shortcuts", JS[JS.index("function renderAccessibility()"):JS.index("const ACCESSIBILITY_OPTIONS")])
 
     def test_handler_guards(self):
         handler = JS[JS.index("document.addEventListener('keydown', event => {\n  if (event.key !== 'Escape') return;"):JS.index("function finishRender()")]
@@ -214,10 +218,10 @@ class StudentEmailHintTests(unittest.TestCase):
         self.assertIn("For LPU students and professors. Use your ${STUDENT_EXAMPLE} email.", JS)
         self.assertNotIn("name@${domain}", JS)
 
-    def test_demo_code_notice_uses_the_demo_only_response_field(self):
+    def test_sign_in_codes_are_never_drawn_on_the_page(self):
         self.assertNotIn("Email is not connected on this computer", JS)
         self.assertNotIn("shown here", JS)
-        self.assertIn("pending.demo_code?", JS)
+        self.assertNotIn("pending.demo_code", JS)
         self.assertIn("We sent a 6-digit code to your Outlook inbox.", JS)
 
 
@@ -325,7 +329,8 @@ class DarkModeTests(unittest.TestCase):
     def test_theme_toggle_and_tokens(self):
         self.assertIn("html[data-theme=\"dark\"]", CSS)
         self.assertIn("lyfind-theme", JS + HTML)
-        self.assertIn('data-action="toggle-theme"', JS)  # available throughout the site and inside dialogs
+        self.assertIn("toggle-theme", JS)  # bottom-right quick theme toggle next to the demo dots
+        self.assertIn("quick-demo", JS)
         self.assertNotIn("topbar-theme", JS + CSS)
         self.assertIn("data-action=\"set-theme\"", JS)
         self.assertIn("Appearance", JS)
@@ -342,7 +347,7 @@ class MobileMenuTests(unittest.TestCase):
         self.assertIn("function renderAccount()", JS)
         self.assertIn("First name", JS)
         self.assertNotIn("Delete account", JS)
-        self.assertLess(JS.index("if (state.view === 'account') return renderAccount();"), JS.index("if (admin()) {"))
+        self.assertLess(JS.index("if (state.view === 'account') return renderAccount();"), JS.index("if (operational()) {"))
 
 
 if __name__ == "__main__":

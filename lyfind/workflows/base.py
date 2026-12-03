@@ -11,7 +11,7 @@ from lyfind.matching import brand_key
 from lyfind.storage import resolve_upload
 from lyfind.users import DomainError, User, require_permission
 
-ACTIVE = ("step1_pending", "step2_pending", "verified", "approved")
+ACTIVE = ("step1_pending", "information_required", "step2_pending", "verified", "approved")
 # Per person, per rolling 24 hours. Staff have no cap. Guests start lower and everything they send is checked by staff.
 DAILY_LIMITS = {"guest": {"lost": 3, "found": 3, "claim": 3}, "student": {"lost": 10, "found": 10, "claim": 5},
                 "professor": {"lost": 10, "found": 10, "claim": 5}}
@@ -65,12 +65,8 @@ class WorkflowBase:
         self.context.matcher = value
 
     def _run_matching(self, conn, actor=None):
-        # Reuse the caller's transaction when a caller explicitly owns the connection.
+        # Reuse the caller's transaction: a failed match rolls back the report too.
         return self.context.matching._run_matching(conn, actor)
-
-    def _run_matching_unlocked(self, actor=None):
-        # Run AI comparisons outside any SQLite write lock so concurrent users stay responsive.
-        return self.context.matching.run_matching_unlocked(actor)
 
     @contextmanager
     def _tx(self):
@@ -153,9 +149,9 @@ class WorkflowBase:
 
     @staticmethod
     def _oldest_report_day(today=None):
-        """The earliest lost or found day still accepted: the same calendar day, 3 months ago."""
+        """The earliest lost or found day still accepted: the same calendar day, 1 month ago."""
         today = today or date.today()
-        month = today.month - 3
+        month = today.month - 1
         year = today.year
         if month < 1:
             month += 12
@@ -179,7 +175,7 @@ class WorkflowBase:
                 raise DomainError("Add a photo before saving.")
             return None
         photo = self._row(conn, "uploads", photo_id)
-        if photo["kind"] != kind or (photo["owner_id"] != user.id and user.role != "admin"):
+        if photo["kind"] != kind or (photo["owner_id"] != user.id and "view_hidden_photo" not in user.permissions()):
             raise DomainError("The selected upload cannot be used here.", 403)
         if claim_id is not None and photo["claim_id"] != int(claim_id):
             raise DomainError("Evidence must be uploaded for this specific claim.")

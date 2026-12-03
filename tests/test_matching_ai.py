@@ -20,6 +20,39 @@ class SignalTests(unittest.TestCase):
         self.adapter.embed_image.side_effect=lambda s: [1,0]
         self.ai=AIMatchingService(self.adapter)
 
+    def test_location_placeholders_provide_no_signal_or_points(self):
+        from lyfind.matching import compare_brands, compare_colors, compare_places
+
+        matcher = TypedDetailsMatchingService()
+        absent = matcher.evaluate(dict(self.report, place=None), dict(self.item, place=None))
+        for missing in (None, "", "  ", "Unknown", "N/A", "not sure", "—", "Location unknown", "not provided"):
+            with self.subTest(missing=missing):
+                self.assertEqual(compare_places(missing, missing), (None, "unknown"))
+                self.assertEqual(compare_places("Library", missing), (None, "unknown"))
+                result = matcher.evaluate(dict(self.report, place=missing), dict(self.item, place=missing))
+                self.assertEqual(result["total"], absent["total"])
+                self.assertNotIn("place", result["contributions"])
+                reason = next(row for row in result["reasons"] if row["key"] == "place")
+                self.assertEqual(reason["state"], "unknown")
+                self.assertIn("Location unavailable", reason["text"])
+        self.assertEqual(compare_brands("not provided", "not provided"), (None, "unknown"))
+        self.assertEqual(compare_colors("Unknown", "Unknown"), (None, "unknown"))
+
+    def test_placeholder_words_do_not_inflate_lexical_or_clip_description(self):
+        from lyfind.matching import spoken
+
+        owner = dict(self.report, description="Unknown", identifying_marks="Not provided", color="N/A", brand="None")
+        office = dict(self.item, description="Not known", private_details="Unknown", color="None", brand="Unknown")
+        self.assertIsNone(self.ai.evaluate(owner, office)["signals"]["description"])
+        self.assertEqual(spoken(owner), "a photo of bags")
+
+    def test_valid_locations_keep_exact_related_and_conflicting_comparison(self):
+        from lyfind.matching import compare_places
+
+        self.assertEqual(compare_places("  Library ", "library"), (1.0, "same"))
+        self.assertEqual(compare_places("Library entrance", "Library"), (0.75, "near"))
+        self.assertEqual(compare_places("Library", "Gym"), (0.1, "different"))
+
     def test_every_signal_is_reported_and_adds_up(self):
         d=self.ai.evaluate(dict(self.report,photo_path='owner.png'),self.item)
         self.assertEqual(set(d['signals']),{'photo','text_image','description','category','color','brand','place','date'})
@@ -32,7 +65,70 @@ class SignalTests(unittest.TestCase):
         d=self.ai.evaluate(self.report,self.item)
         self.assertIsNone(d['signals']['photo']);self.assertIsNotNone(d['signals']['text_image'])
         self.assertEqual(d['photo_source'],'owner_description')
+        self.assertNotEqual(d['level'], 'strong')
+        self.assertLess(d['total'], 80)
+        self.assertTrue(any('Without an owner photo' in text for text in d['caps']))
         self.assertEqual(next(r for r in d['reasons'] if r['key']=='photo')['state'],'unknown')
+
+    def test_failed_owner_embedding_keeps_caption_to_office_photo(self):
+        def image(path):
+            if path == "owner.png":
+                raise OSError("damaged photo")
+            return [1, 0]
+
+        self.adapter.embed_image.side_effect = image
+        result = self.ai.evaluate(dict(self.report, photo_path="owner.png"), self.item)
+        self.assertIsNone(result["signals"]["photo"])
+        self.assertIsNotNone(result["signals"]["text_image"])
+        self.assertIn("unavailable", result["note"])
+
+    def test_different_explicit_iphone_models_are_flagged(self):
+        report = dict(self.report, category="electronics", description="Apple iPhone 11")
+        office = dict(self.item, category="electronics", description="iPhone 11")
+        self.assertEqual(self.ai.evaluate(report, office)["metadata"]["models"], "compatible")
+        result = self.ai.evaluate(report, dict(office, description="iPhone 12"))
+        self.assertEqual(result["metadata"]["models"], "different")
+        self.assertLess(result["total"], 60)
+
+    def test_extra_office_views_are_compared_without_inflating_rank(self):
+        owner = dict(self.report, photo_path="owner.png")
+        without = self.ai.evaluate(owner, self.item)
+        with_extra = self.ai.evaluate(owner, dict(self.item, extra_photo_paths=["extra.png", "extra.png"]))
+        self.assertEqual(with_extra["total"], without["total"])
+        self.assertEqual(with_extra["similarity"]["additional_office_photo_1"], 1.0)
+        self.assertNotIn("additional_office_photo_2", with_extra["similarity"])
+
+    def test_multi_view_corroboration_needs_distinct_pairs_on_both_sides(self):
+        from lyfind.matching import corroborating_views
+
+        a, b = [[1.0, 0.0]], [[0.0, 1.0]]
+        self.assertEqual(corroborating_views([a, b], [a, b]), 1.0)
+        self.assertIsNone(corroborating_views([a, a], [a, b]))
+        self.assertIsNone(corroborating_views([a, b], [a, a]))
+        self.assertIsNone(corroborating_views([a, b], [a, [[0.0, -1.0]]]))
+
+    def test_preview_multi_photo_adjustment_is_capped_and_opt_in(self):
+        class DinoFixture:
+            matching_method = "dino_ai"
+
+            def embed_image(self, path):
+                return {"owner": [1, 0, 0], "office": [0.60, 0.80, 0],
+                        "owner-extra": [0.50, 0.866, 0], "office-extra": [1, 0, 0]}[path]
+
+            def embed_text(self, _text):
+                return None
+
+        report = dict(self.report, photo_path="owner", extra_photo_paths=["owner-extra"])
+        item = dict(self.item, photo_path="office", extra_photo_paths=["office-extra"])
+        matcher = AIMatchingService(DinoFixture())
+        with patch.dict(os.environ, {"MATCH_MULTIPHOTO": "0"}):
+            regular = matcher.evaluate(report, item)
+        with patch.dict(os.environ, {"MATCH_MULTIPHOTO": "1"}):
+            enabled = matcher.evaluate(report, item)
+        self.assertGreater(enabled["signals"]["photo"], regular["signals"]["photo"])
+        self.assertLessEqual(enabled["signals"]["photo"] - regular["signals"]["photo"], 0.121)
+        self.assertTrue(enabled["multi_photo_used"])
+        self.assertFalse(regular["multi_photo_used"])
 
     def test_category_filter_runs_before_any_model_inference(self):
         self.assertEqual(self.ai.compare(self.report,dict(self.item,category='keys')),(0.0,'hidden'))
@@ -56,6 +152,40 @@ class SignalTests(unittest.TestCase):
         d=self.ai.evaluate(dict(self.report,photo_path='owner.png'),self.item)
         self.assertEqual(d['level'],'hidden');self.assertLess(d['total'],60)
         self.assertTrue(any('not of the same item' in cap for cap in d['caps']))
+
+    def test_a_clear_new_angle_with_the_same_details_can_be_strong(self):
+        class AngleAdapter:
+            matching_method = "dino_ai"
+
+            def embed_text(self, text):
+                return [1.0, 0.0]
+
+            def embed_image(self, path):
+                return self.embed_image_views(path)[0]
+
+            def embed_image_views(self, path):
+                if "owner" in str(path):
+                    return [[0.70, 0.714], [0.90, 0.436], [0.88, 0.475], [0.70, 0.714], [0.70, 0.714]]
+                return [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]
+
+        service = AIMatchingService(AngleAdapter())
+        same = service.evaluate(dict(self.report, photo_path="owner.png"), self.item)
+        self.assertEqual(same["level"], "strong")
+        self.assertGreaterEqual(same["total"], 80)
+        clash = service.evaluate(dict(self.report, photo_path="owner.png", color="red"), dict(self.item, color="blue"))
+        self.assertNotEqual(clash["level"], "strong")
+        self.assertLessEqual(clash["total"], 69)
+        self.assertGreaterEqual(clash["total"], 60)
+
+    def test_a_shared_description_survives_a_different_private_note(self):
+        lost = dict(category="electronics", description="Phone Samsung black color blue case", color="Blue", brand="Samsung",
+                    place="Library", date_lost="2026-01-01", identifying_marks="broken case dirty")
+        item = dict(category="electronics", description="black Samsung phone in a blue case", color="Blue", brand="Samsung",
+                    place="Library", date_found="2026-01-02", private_details="scratch near the camera")
+        typed = TypedDetailsMatchingService()
+        info = typed.evaluate(lost, item)
+        self.assertGreaterEqual(info["signals"]["description"], 0.55)
+        self.assertIn(info["level"], ("possible", "strong"))
 
     def test_same_item_from_another_angle_is_possible_not_hidden(self):
         # DINOv2 raw ~0.61 (same shoes, different viewpoint) used to vanish below the Strong floor.
@@ -137,6 +267,7 @@ class SignalTests(unittest.TestCase):
     def test_prepared_loader_forbids_remote_code_and_network_resolution(self):
         with tempfile.TemporaryDirectory() as folder:
             clip=Path(folder,'clip'); clip.mkdir(); (clip/'modules.json').write_text('[]')
+            (clip/'model.safetensors').write_bytes(b'fixture')
             missing=Path(folder,'no-dino')
             lib=types.ModuleType('sentence_transformers');lib.SentenceTransformer=MagicMock()
             torch=types.ModuleType('torch');torch.set_num_threads=MagicMock()
@@ -168,18 +299,31 @@ class ScorePersistenceTests(unittest.TestCase):
     def test_rerun_removes_only_unreviewed_below_threshold_suggestions(self):
         report=self.fx.report();item=self.fx.item()
         with self.fx.db.connect() as c:c.execute("UPDATE items SET color='red',brand='Other',place='Other' WHERE id=?",(item['id'],))
-        self.fx.service.run_matching(self.fx.admin)
-        self.assertEqual(self.fx.service.dashboard(self.fx.admin)['matches'],[])
+        with patch.dict(os.environ, {"MATCH_REVIEW_MIN": "30"}):
+            self.fx.service.run_matching(self.fx.admin)
+        lower, = self.fx.service.dashboard(self.fx.admin)["matches"]
+        self.assertEqual(lower["level"], "lower")
+        self.assertLess(lower["score"], 60)
+        self.assertEqual(self.fx.service.dashboard(self.fx.student)["matches"], [])
+        with patch.dict(os.environ, {"MATCH_REVIEW_TOP_K": "0"}):
+            self.fx.service.run_matching(self.fx.admin)
+        self.assertEqual(self.fx.service.dashboard(self.fx.admin)["matches"], [])
 
     def test_legacy_schema_migrates_without_losing_records(self):
-        self.fx.report();self.fx.item()
-        with self.fx.db.connect() as c:
-            c.execute('ALTER TABLE matches DROP COLUMN score_details')
-            before=c.execute('SELECT COUNT(*) FROM matches').fetchone()[0]
-        self.fx.db.initialize();self.fx.db.initialize()
-        with self.fx.db.connect() as c:
-            self.assertEqual(c.execute('SELECT COUNT(*) FROM matches').fetchone()[0],before)
-            self.assertEqual(json.loads(c.execute('SELECT score_details FROM matches').fetchone()[0]),{})
+        # This exercises the legacy SQLite migration, including in the MySQL workflow runner.
+        from lyfind.database import Database as SQLiteDatabase
+        from lyfind.seed import seed_demo
+        with tempfile.TemporaryDirectory() as folder:
+            db = SQLiteDatabase(Path(folder) / 'legacy.sqlite3')
+            db.initialize(); seed_demo(db, Path(folder) / 'uploads')
+            with db.connect() as c:
+                c.execute('ALTER TABLE matches DROP COLUMN score_details')
+                before=c.execute('SELECT COUNT(*) FROM matches').fetchone()[0]
+                self.assertGreater(before, 0)
+            db.initialize();db.initialize()
+            with db.connect() as c:
+                self.assertEqual(c.execute('SELECT COUNT(*) FROM matches').fetchone()[0],before)
+                self.assertEqual(json.loads(c.execute('SELECT score_details FROM matches').fetchone()[0]),{})
 
 
 if __name__=='__main__':unittest.main()

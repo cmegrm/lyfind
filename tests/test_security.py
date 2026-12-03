@@ -27,14 +27,15 @@ class Base(unittest.TestCase):
         self.assertEqual(status, 200, result)
         return result["data"]
 
-    def sign_in_with_code(self, email, code, password="CampusPass42!"):
+    def sign_in_with_code(self, email, code, password="campus pass 42", account_number=""):
         """Check the emailed code, then set the password that later sign-ins use."""
         status, result = self.call("/api/auth/school/verify", {"email": email, "code": code})
         if status != 200:
             return status, result
         status, result = self.call("/api/auth/school/password", {
             "email": email, "setup_token": result["data"]["setup_token"],
-            "name": "New Person", "password": password, "confirm": password,
+            "first_name": "New", "last_name": "Person", "password": password, "confirm": password,
+            "student_number": account_number,
         })
         if status == 200:
             self.csrf = result["data"]["csrf_token"]
@@ -65,18 +66,34 @@ class SchoolEmailCodeTests(Base):
         email = "2024-1-10001@lpunetwork.edu.ph"
         status, result = self.call("/api/auth/school/request", {"email": email})
         self.assertEqual(status, 200, result)
-        status, result = self.sign_in_with_code(email, result["data"]["demo_code"], "LockerKey42!")
+        status, result = self.sign_in_with_code(email, result["data"]["demo_code"], "locker key 42")
         self.assertEqual(status, 200, result)
         self.assertEqual(result["data"]["user"]["role"], "student")
         self.fresh_client()
         status, again = self.call("/api/auth/school/request", {"email": email})
         self.assertEqual(status, 400)
         self.assertIn("password", again["error"])
-        status, result = self.call("/api/auth/login", {"email": email, "password": "LockerKey42!"})
+        status, result = self.call("/api/auth/login", {"email": email, "password": "locker key 42"})
         self.assertEqual(status, 200, result)
         self.assertEqual(self.call("/api/dashboard")[0], 200)
         row = self.user_row(email)
         self.assertEqual((row["first_name"], row["last_name"], row["name"]), ("New", "Person", "New Person"))
+
+    def test_school_setup_requires_a_number_and_can_retry_with_the_same_token(self):
+        email = "new.faculty@lpu.edu.ph"
+        with self.db.connect() as conn:
+            conn.execute("INSERT INTO roster(email, role) VALUES (?, 'professor')", (email,))
+        _, sent = self.call("/api/auth/school/request", {"email": email})
+        _, verified = self.call("/api/auth/school/verify", {"email": email, "code": sent["data"]["demo_code"]})
+        payload = {"email": email, "setup_token": verified["data"]["setup_token"],
+                   "first_name": "New", "last_name": "Faculty", "password": "locker key 42"}
+        for number in ("", "2025-02-9999"):
+            status, result = self.call("/api/auth/school/password", {**payload, "student_number": number})
+            self.assertEqual(status, 400, result)
+            self.assertIn("student_number", result["fields"])
+        status, result = self.call("/api/auth/school/password", {**payload, "student_number": "2025-02-99999"})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["data"]["user"]["student_number"], "2025-02-99999")
 
     def test_a_school_account_stores_each_part_of_the_name(self):
         email = "2024-1-10002@lpunetwork.edu.ph"
@@ -85,15 +102,21 @@ class SchoolEmailCodeTests(Base):
         status, checked = self.call("/api/auth/school/verify", {"email": email, "code": result["data"]["demo_code"]})
         self.assertEqual(status, 200, checked)
         token = checked["data"]["setup_token"]
+        status, missing = self.call("/api/auth/school/password", {
+            "email": email, "setup_token": token, "name": "Juan Cruz",
+            "password": "locker key 42", "confirm": "locker key 42",
+        })
+        self.assertEqual(status, 400, missing)
+        self.assertTrue({"first_name", "last_name"} <= missing["fields"].keys())
         status, rejected = self.call("/api/auth/school/password", {
             "email": email, "setup_token": token, "first_name": "A", "last_name": "Cruz",
-            "password": "LockerKey42!", "confirm": "LockerKey42!",
+            "password": "locker key 42", "confirm": "locker key 42",
         })
         self.assertEqual(status, 400, rejected)
         status, created = self.call("/api/auth/school/password", {
             "email": email, "setup_token": token,
             "first_name": "Juan", "middle_name": "Dela", "last_name": "Cruz", "suffix": "Jr.",
-            "password": "LockerKey42!", "confirm": "LockerKey42!",
+            "password": "locker key 42", "confirm": "locker key 42",
         })
         self.assertEqual(status, 200, created)
         self.assertEqual(created["data"]["user"]["name"], "Juan Dela Cruz Jr.")
@@ -103,16 +126,16 @@ class SchoolEmailCodeTests(Base):
 
     def test_unlisted_address_gets_the_neutral_message_and_no_code(self):
         status, other = self.call("/api/auth/school/request", {"email": "someone.else@gmail.com"})
-        self.assertEqual((status, other["error"]), (400, "Use your @lpunetwork.edu.ph school email."))
+        self.assertEqual(other["error"], DENIED)  # the same words, so the roster is not revealed by wording
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM email_codes WHERE email LIKE 'someone.else%'").fetchone()[0], 0)
         self.app.demo_mode = self.app.auth.demo_mode = False
         with patch("lyfind.auth.smtplib.SMTP"), patch.dict(os.environ, {"SMTP_HOST": "mail.example", "SMTP_FROM": "csa@example.org"}):
             self.app.auth.smtp_enabled = True
-            status, result = self.call("/api/auth/school/request", {"email": "2026-1-19999@lpunetwork.edu.ph"})
+            status, result = self.call("/api/auth/school/request", {"email": "stranger@lpu.edu.ph"})
         self.assertEqual((status, result["error"]), (403, DENIED))
         with self.db.connect() as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM email_codes WHERE email='2026-1-19999@lpunetwork.edu.ph'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM email_codes WHERE email LIKE 'stranger%'").fetchone()[0], 0)
 
     def test_demo_mode_allows_a_valid_student_email_that_is_not_on_the_roster(self):
         status, result = self.call("/api/auth/school/request", {"email": "2024-1-00001@lpunetwork.edu.ph"})
@@ -125,23 +148,23 @@ class SchoolEmailCodeTests(Base):
     def test_empty_roster_allows_the_school_domain_only_and_new_accounts_start_as_students(self):
         with self.db.connect() as conn:
             conn.execute("DELETE FROM roster")
-        self.assertEqual(self.call("/api/auth/school/request", {"email": "outsider@gmail.com"})[0], 400)
-        status, result = self.call("/api/auth/school/request", {"email": "2026-1-10002@LPUNETWORK.edu.ph"})
+        self.assertEqual(self.call("/api/auth/school/request", {"email": "outsider@gmail.com"})[0], 403)
+        status, result = self.call("/api/auth/school/request", {"email": "New.Person@LPU.edu.ph"})
         self.assertEqual(status, 200, result)
-        status, result = self.sign_in_with_code("2026-1-10002@lpunetwork.edu.ph", result["data"]["demo_code"])
+        status, result = self.sign_in_with_code("new.person@lpu.edu.ph", result["data"]["demo_code"], account_number="2025-02-71426")
         self.assertEqual(status, 200, result)
         self.assertEqual(result["data"]["user"]["role"], "student")
-        self.assertEqual(self.user_row("2026-1-10002@lpunetwork.edu.ph")["email_verified"], 1)
+        self.assertEqual(self.user_row("new.person@lpu.edu.ph")["email_verified"], 1)
 
     def test_roster_role_decides_student_or_professor_and_inactive_rows_are_refused(self):
         with self.db.connect() as conn:
-            conn.execute("INSERT INTO roster(email,name,role) VALUES('prof.new@lpunetwork.edu.ph','Prof New','professor')")
-            conn.execute("INSERT INTO roster(email,name,role,active) VALUES('gone@lpunetwork.edu.ph','Gone','student',0)")
-        status, result = self.call("/api/auth/school/request", {"email": "prof.new@lpunetwork.edu.ph"})
-        status, result = self.sign_in_with_code("prof.new@lpunetwork.edu.ph", result["data"]["demo_code"])
+            conn.execute("INSERT INTO roster(email,name,role,student_number) VALUES('prof.new@lpu.edu.ph','Prof New','professor','2024-02-57122')")
+            conn.execute("INSERT INTO roster(email,name,role,active) VALUES('gone@lpu.edu.ph','Gone','student',0)")
+        status, result = self.call("/api/auth/school/request", {"email": "prof.new@lpu.edu.ph"})
+        status, result = self.sign_in_with_code("prof.new@lpu.edu.ph", result["data"]["demo_code"])
         self.assertEqual(result["data"]["user"]["role"], "professor")
         self.fresh_client()
-        self.assertEqual(self.call("/api/auth/school/request", {"email": "gone@lpunetwork.edu.ph"})[1]["error"], DENIED)
+        self.assertEqual(self.call("/api/auth/school/request", {"email": "gone@lpu.edu.ph"})[1]["error"], DENIED)
 
     def test_code_is_hashed_single_use_and_six_digits(self):
         _, result = self.call("/api/auth/school/request", {"email": "2024-1-20001@lpunetwork.edu.ph"})
@@ -231,7 +254,7 @@ class SchoolEmailCodeTests(Base):
                 status, result = self.call("/api/auth/school/request", {"email": "2024-1-20001@lpunetwork.edu.ph"})
         self.assertEqual(status, 200, result)
         self.assertNotIn("demo_code", result["data"])
-        self.assertIn("Use this code", smtp.return_value.send_message.call_args.args[0].get_body(preferencelist=('plain',)).get_content())
+        self.assertIn("Your LyFind code is", smtp.return_value.send_message.call_args.args[0].get_body(preferencelist=("plain",)).get_content())
 
     def test_demo_code_is_hidden_when_email_is_configured_even_in_demo_mode(self):
         with patch("lyfind.auth.smtplib.SMTP"), patch.dict(os.environ, {"SMTP_HOST": "mail.example", "SMTP_FROM": "csa@example.org"}):
@@ -244,7 +267,7 @@ class SchoolEmailCodeTests(Base):
         config = self.call("/api/config")[1]["data"]
         self.assertTrue(config["school_email_ready"])
         self.assertNotIn("roster", config)
-        self.assertEqual(config["school_domains"], ["lpunetwork.edu.ph"])
+        self.assertEqual(config["school_domains"], ["lpu.edu.ph", "lpunetwork.edu.ph"])
 
 
 class StudentEmailFormatTests(Base):
@@ -266,7 +289,7 @@ class StudentEmailFormatTests(Base):
     def test_wrong_formats_get_a_friendly_message(self):
         self.empty_roster()
         year = __import__("datetime").date.today().year
-        for email in ("maria@lpunetwork.edu.ph", "2025-2-1345@lpunetwork.edu.ph", "2025-22-01345@lpunetwork.edu.ph",
+        for email in ("maria@lpunetwork.edu.ph", "2025-2-1345@lpunetwork.edu.ph", "2025-222-01345@lpunetwork.edu.ph",
                       "1999-2-01345@lpunetwork.edu.ph", f"{year + 1}-2-01345@lpunetwork.edu.ph", "2025-2-0134a@lpunetwork.edu.ph",
                       "2025-2-01345 @lpunetwork.edu.ph"):
             status, result = self.call("/api/auth/school/request", {"email": email})
@@ -283,34 +306,34 @@ class StudentEmailFormatTests(Base):
         self.assertEqual(self.call("/api/auth/school/request", {"email": "2025-7-01345@lpunetwork.edu.ph"})[0], 400)
         self.assertEqual(self.call("/api/auth/school/request", {"email": "2025-2-01345@lpunetwork.edu.ph"})[0], 200)
 
-    def test_professors_use_the_school_domain_and_the_roster_role(self):
+    def test_professor_on_either_domain_works_through_the_roster_or_the_domain_default(self):
         with self.db.connect() as conn:
             conn.execute("INSERT INTO roster(email,name,role) VALUES('maria.prof@lpunetwork.edu.ph','Maria Prof','professor')")
-            conn.execute("INSERT INTO roster(email,name,role) VALUES('dr.cruz@lpunetwork.edu.ph','Dr Cruz','professor')")
-        for email in ("maria.prof@lpunetwork.edu.ph", "dr.cruz@lpunetwork.edu.ph"):
+            conn.execute("INSERT INTO roster(email,name,role) VALUES('dr.cruz@lpu.edu.ph','Dr Cruz','professor')")
+        for email in ("maria.prof@lpunetwork.edu.ph", "dr.cruz@lpu.edu.ph"):
             self.fresh_client()
             _, result = self.call("/api/auth/school/request", {"email": email})
-            status, result = self.sign_in_with_code(email, result["data"]["demo_code"])
+            status, result = self.sign_in_with_code(email, result["data"]["demo_code"], account_number="2021-02-39127")
             self.assertEqual((status, result["data"]["user"]["role"]), (200, "professor"), email)
-            self.assertEqual(self.user_row(email)["student_number"], "")
+            self.assertEqual(self.user_row(email)["student_number"], "2021-02-39127")
         self.empty_roster()
         self.fresh_client()
-        self.assertEqual(self.call("/api/auth/school/request", {"email": "2026-1-10003@lpunetwork.edu.ph"})[0], 200)  # lpu.edu.ph default role: student
+        self.assertEqual(self.call("/api/auth/school/request", {"email": "someone@lpu.edu.ph"})[0], 200)  # lpu.edu.ph default role: student
 
     def test_roster_fills_in_the_student_number_and_staff_see_it(self):
         self.login("admin")
         self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "2024-1-00077@lpunetwork.edu.ph", "name": "Lea Reyes", "role": "student"})[0], 200)
-        csv_text = "email,name,role\n2023-2-00123@lpunetwork.edu.ph,Ben,student\ndr.x@lpunetwork.edu.ph,Dr X,professor\n"
+        csv_text = "email,name,role,student_number\n2023-2-00123@lpunetwork.edu.ph,Ben,student,\ndr.x@lpu.edu.ph,Dr X,professor,2020-02-23113\n"
         self.assertEqual(self.call("/api/roster/import", {"csv": csv_text})[0], 200)
         numbers = {row["email"]: row["student_number"] for row in self.dashboard()["roster"]}
         self.assertEqual(numbers["2024-1-00077@lpunetwork.edu.ph"], "2024-1-00077")
         self.assertEqual(numbers["2023-2-00123@lpunetwork.edu.ph"], "2023-2-00123")
-        self.assertEqual(numbers["dr.x@lpunetwork.edu.ph"], "")
+        self.assertEqual(numbers["dr.x@lpu.edu.ph"], "2020-02-23113")
 
     def test_staff_see_the_student_number_on_claims_and_people(self):
         self.login("admin")
         data = self.dashboard()
-        self.assertTrue(any(person["student_number"] == "2025-2-00001" for person in data["people"]))
+        self.assertTrue(any(person["student_number"] == "2025-02-00001" for person in data["people"]))
         self.assertTrue(all("claimant_student_number" in claim for claim in data["claims"]))
 
     def test_guests_cannot_sign_up_with_a_school_address_and_demo_accounts_still_work(self):
@@ -322,7 +345,7 @@ class StudentEmailFormatTests(Base):
 
 class GuestSignUpTests(Base):
     body = {"email": "visitor@example.org"}
-    password = "BlueKettle42!"
+    password = "blue kettle 42"
 
     def finish_guest(self, email, code, password=None):
         status, result = self.call("/api/auth/register/verify", {"email": email, "code": code})
@@ -421,7 +444,7 @@ class CapsAndFlagsTests(Base):
         self.assertIn("tomorrow", result["error"])
 
     def test_students_have_a_higher_cap(self):
-        student = User.from_row(self.user_row('demo.student@example.test'))
+        student = User.from_row(self.db.connect().execute("SELECT * FROM users WHERE email='demo.student@example.test'").fetchone())
         service = self.app.service
         made = 0
         with self.assertRaises(DomainError) as caught:
@@ -436,7 +459,7 @@ class CapsAndFlagsTests(Base):
                 service.create_found_report(student, found)
 
     def test_claim_cap_applies_and_staff_have_none(self):
-        row = lambda email: User.from_row(self.user_row(email))
+        row = lambda email: User.from_row(self.db.connect().execute("SELECT * FROM users WHERE email=?", (email,)).fetchone())
         student, admin = row("demo.student@example.test"), row("demo.admin@example.test")
         with self.db.connect() as conn:
             item, report = conn.execute("SELECT id FROM items LIMIT 1").fetchone()[0], conn.execute("SELECT id FROM lost_reports LIMIT 1").fetchone()[0]
@@ -454,8 +477,8 @@ class CapsAndFlagsTests(Base):
         data = self.dashboard()
         pending = next(r for r in data["reports"] if r["flagged"])
         self.assertEqual(pending["owner_role"], "guest")
-        service, admin = self.app.service, User.from_row(self.user_row('demo.admin@example.test'))
-        guest = User.from_row(self.user_row('demo.guest@example.test'))
+        service, admin = self.app.service, User.from_row(self.db.connect().execute("SELECT * FROM users WHERE email='demo.admin@example.test'").fetchone())
+        guest = User.from_row(self.db.connect().execute("SELECT * FROM users WHERE email='demo.guest@example.test'").fetchone())
         report = service.create_lost_report(guest, {"category": "electronics", "description": "Black smartphone with a plain dark case", "color": "Black",
                                                     "brand_choice": "unknown", "place": "Jose P. Laurel (JPL) Building", "date_lost": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))})
         with self.db.connect() as conn:
@@ -518,14 +541,14 @@ class StaffToolTests(Base):
         self.fresh_client()
         self.login("student")
         self.assertEqual(self.call("/api/users/block", {"user_id": admin["id"], "blocked": True, "reason": "no"})[0], 403)
-        self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "a@lpunetwork.edu.ph"})[0], 403)
+        self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "a@lpu.edu.ph"})[0], 403)
         self.assertEqual(self.call("/api/reports/review", {"kind": "lost", "id": 1, "action": "hide", "reason": "x"})[0], 403)
 
     def test_blocking_an_active_session_logs_that_person_out(self):
         self.login("student")
         student_cookie = [c for c in self.jar]
         self.assertEqual(self.call("/api/dashboard")[0], 200)
-        self.app.service.set_blocked(User.from_row(self.user_row('demo.admin@example.test')),
+        self.app.service.set_blocked(User.from_row(self.db.connect().execute("SELECT * FROM users WHERE email='demo.admin@example.test'").fetchone()),
                                      self.user_row("demo.student@example.test")["id"], True, "Test")
         self.assertEqual(self.call("/api/dashboard")[0], 401)
         self.assertTrue(student_cookie)
@@ -562,25 +585,25 @@ class StaffToolTests(Base):
 
     def test_roster_add_toggle_remove_and_csv_import(self):
         self.login("admin")
-        self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "New.Student@lpunetwork.edu.ph", "name": "New Student", "role": "student"})[0], 200)
+        self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "New.Student@lpu.edu.ph", "name": "New Student", "role": "student", "student_number": "2025-02-98519"})[0], 200)
         self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "not-an-email"})[0], 400)
-        self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "a@lpunetwork.edu.ph", "role": "admin"})[0], 400)
+        self.assertEqual(self.call("/api/roster/save", {"action": "add", "email": "a@lpu.edu.ph", "role": "admin"})[0], 400)
         roster = self.dashboard()["roster"]
-        row = next(r for r in roster if r["email"] == "new.student@lpunetwork.edu.ph")
+        row = next(r for r in roster if r["email"] == "new.student@lpu.edu.ph")
         self.assertEqual(self.call("/api/roster/save", {"action": "toggle", "id": row["id"]})[0], 200)
         self.assertEqual(next(r for r in self.dashboard()["roster"] if r["id"] == row["id"])["active"], 0)
         self.assertEqual(self.call("/api/roster/save", {"action": "remove", "id": row["id"]})[0], 200)
-        csv_text = "Email,Name,Student Number,Role\nann@lpunetwork.edu.ph,Ann,2026-1,student\nbad-row,Bob,2,student\nprof@lpunetwork.edu.ph,Prof,,professor\nx@lpunetwork.edu.ph,X,3,janitor\n"
+        csv_text = "Email,Name,Student Number,Role\nann@lpu.edu.ph,Ann,2025-02-73112,student\nbad-row,Bob,2,student\nprof@lpu.edu.ph,Prof,2021-02-31459,professor\nmissing@lpu.edu.ph,Missing,,professor\nx@lpu.edu.ph,X,3,janitor\n"
         status, result = self.call("/api/roster/import", {"csv": csv_text})
         self.assertEqual(status, 200, result)
-        self.assertEqual((result["data"]["added"], result["data"]["skipped_count"]), (2, 2))
+        self.assertEqual((result["data"]["added"], result["data"]["skipped_count"]), (2, 3))
         self.assertEqual(self.call("/api/roster/import", {"csv": "name\nOnly a name"})[0], 400)
         actions = [a["action"] for a in self.dashboard()["audit"]]
         self.assertIn("ROSTER_IMPORTED", actions)
         self.assertIn("ROSTER_ADDED", actions)
         self.fresh_client()
-        _, request = self.call("/api/auth/school/request", {"email": "ann@lpunetwork.edu.ph"})
-        self.assertEqual(self.sign_in_with_code("ann@lpunetwork.edu.ph", request["data"]["demo_code"])[0], 200)
+        _, request = self.call("/api/auth/school/request", {"email": "ann@lpu.edu.ph"})
+        self.assertEqual(self.sign_in_with_code("ann@lpu.edu.ph", request["data"]["demo_code"])[0], 200)
 
 
 class HiddenDetailsAndHygieneTests(Base):

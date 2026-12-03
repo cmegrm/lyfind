@@ -7,7 +7,9 @@ import secrets
 from lyfind.language import permission_denied
 from lyfind.passwords import MIN_LENGTH, counted_length
 
-_SUFFIX = {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "v"}
+STAFF_ROLES = frozenset({"staff", "admin"})
+
+_SUFFIX = {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"}
 
 
 def split_display_name(name):
@@ -16,7 +18,7 @@ def split_display_name(name):
     if not parts:
         return "", "", "", ""
     suffix = ""
-    if len(parts) > 1 and parts[-1].lower().rstrip(".") in {item.rstrip(".") for item in _SUFFIX}:
+    if len(parts) > 1 and parts[-1].lower().rstrip(".") in _SUFFIX:
         suffix = parts.pop()
     if len(parts) == 1:
         return parts[0], "", "", suffix
@@ -31,6 +33,11 @@ def join_display_name(first, middle="", last="", suffix=""):
 
 def _tidy(value):
     return " ".join(str(value or "").split())
+
+
+def capitalize_person_name(value):
+    """Capitalize lowercase name segments while preserving intentional mixed casing."""
+    return re.sub(r"[^\W\d_]+", lambda m: m[0][0].upper() + m[0][1:] if m[0].islower() else m[0], _tidy(value), flags=re.UNICODE)
 
 
 def person_name(first="", middle="", last="", suffix="", name=""):
@@ -54,8 +61,8 @@ def person_name(first="", middle="", last="", suffix="", name=""):
             problems["last_name"] = "Use 40 characters or fewer."
         if len(middle) > 40:
             problems["middle_name"] = "Use 40 characters or fewer."
-        if len(suffix) > 12:
-            problems["suffix"] = "Use 12 characters or fewer."
+        if suffix and suffix.casefold() not in _SUFFIX:
+            problems["suffix"] = "Use Jr., Sr., or a Roman numeral from II to X, or leave it blank."
     else:
         source = _tidy(name)
         if len(source) > 120:
@@ -63,6 +70,9 @@ def person_name(first="", middle="", last="", suffix="", name=""):
         first, middle, last, suffix = split_display_name(source)
         if not first:
             problems["name"] = "Add your name."
+    first, middle, last = (capitalize_person_name(value) for value in (first, middle, last))
+    if suffix:
+        suffix = {"jr": "Jr.", "sr": "Sr."}.get(suffix.lower().rstrip("."), suffix.upper())
     return join_display_name(first, middle, last, suffix), first, middle, last, suffix, problems
 
 
@@ -103,7 +113,7 @@ class User:
         if "email_verified" in data and not data["email_verified"]:
             data["active"] = False  # an unconfirmed sign-up cannot do anything yet
         kind = {"student": Student, "professor": Professor, "guest": Guest,
-                "admin": CSAAdministrator}.get(data["role"], Guest)
+                "staff": CSAStaff, "admin": CSAAdministrator}.get(data["role"], Guest)
         person = kind(data["id"], data["name"], data["email"],
                       data.get("active", True), data.get("blocked", False))
         person.phone = data.get("phone") or ""
@@ -136,28 +146,34 @@ class Guest(User):
     role = "guest"
 
     def permissions(self):
-        return super().permissions()
+        return super().permissions() | {"report_found"}
 
 
 class Student(User):
     role = "student"
 
     def permissions(self):
-        return super().permissions() | {"report_found", "view_found_board"}
+        return super().permissions() | {"report_found"}
 
 
 class Professor(Student):
     role = "professor"
 
 
-class CSAAdministrator(User):
-    role = "admin"
+class CSAStaff(User):
+    role = "staff"
 
     def permissions(self):
         return {"view_own", "view_inventory", "receive_item", "run_matching",
                 "decide_match", "verify_online", "verify_in_person", "approve_claim",
-                "release_item", "manage_staff", "view_audit", "expire_items",
-                "view_hidden_photo", "record_consent", "moderate", "manage_roster"}
+                "release_item", "expire_items", "view_hidden_photo", "record_consent", "moderate"}
+
+
+class CSAAdministrator(CSAStaff):
+    role = "admin"
+
+    def permissions(self):
+        return super().permissions() | {"manage_staff", "manage_accounts", "view_audit", "manage_roster"}
 
 
 def require_permission(user, action):
@@ -177,6 +193,9 @@ def hash_password(password):
 
 def check_password(password, encoded):
     try:
+        if encoded.startswith(('scrypt:', 'pbkdf2:')):
+            from lyfind.legacy_passwords import check_legacy_password
+            return check_legacy_password(password, encoded)
         algorithm, rounds, salt, digest = encoded.split("$")
         if algorithm != "pbkdf2_sha256":
             return False

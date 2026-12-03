@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lyfind import passwords
 import test_auth_http as http_base
+from lyfind.ai_runtime import CLIP_DIR
 from lyfind.seed import sample_image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PasswordRulebookTests(unittest.TestCase):
     def test_checklist_matches_each_rule(self):
-        good = passwords.checklist("BlueKettle42!", "Jamie Lee", "jamie@example.org")
+        good = passwords.checklist("blue kettle 42", "Jamie Lee", "jamie@example.org")
         self.assertEqual(good, {"length": True, "identity": True, "letter": True, "mix": True})
         self.assertFalse(passwords.checklist("short1", "A B", "a@b.co")["length"])
         self.assertFalse(passwords.checklist("jamielee-2026!", "Jamie Lee", "x@y.co")["identity"])
@@ -25,23 +26,23 @@ class PasswordRulebookTests(unittest.TestCase):
         self.assertFalse(passwords.checklist("1234567890123", "", "")["letter"])
         self.assertFalse(passwords.checklist("onlylettershere", "", "")["mix"])
 
-    def test_spaces_cannot_replace_a_required_symbol(self):
-        self.assertIsNotNone(passwords.first_problem("correct horse 1", "Sam", "sam@example.org"))
+    def test_spaces_count_as_a_mix_so_passphrases_work(self):
+        self.assertIsNone(passwords.first_problem("correct horse 1", "Sam", "sam@example.org"))
 
     def test_spaces_do_not_count_toward_the_length(self):
         self.assertEqual(passwords.counted_length("abcd efg "), 7)
         self.assertIn("Spaces do not count", passwords.first_problem("abc defg", "", ""))
-        self.assertIsNone(passwords.first_problem("AbcdEfg1!", "", ""))
+        self.assertIsNone(passwords.first_problem("abcd efg1", "", ""))
 
     def test_first_problem_is_plain_language_and_none_when_ok(self):
-        self.assertIn("8 to 128", passwords.first_problem("abc", "", ""))
+        self.assertIn("8 to 20", passwords.first_problem("abc", "", ""))
         self.assertIn("name or email", passwords.first_problem("samsmith-pass 1", "Sam Smith", "q@example.org"))
         self.assertIsNone(passwords.first_problem("Tr1ck-y pass!", "", ""))
 
-    def test_password_is_eight_to_128_characters(self):
-        self.assertIn("8 to 128", passwords.first_problem("short1a", "", ""))
-        self.assertIn("128", passwords.first_problem("A1!"+"a"*126, "", ""))
-        self.assertIsNone(passwords.first_problem("StaffKey42!", "", ""))
+    def test_password_is_eight_to_twenty_characters(self):
+        self.assertIn("8 to 20", passwords.first_problem("short1a", "", ""))
+        self.assertIn("20", passwords.first_problem("abcdefghij12345678901", "", ""))
+        self.assertIsNone(passwords.first_problem("staffkey1", "", ""))
 
 
 class SignUpTests(unittest.TestCase):
@@ -60,7 +61,7 @@ class SignUpTests(unittest.TestCase):
         if status != 200:
             return status, result
         body = {"email": email, "setup_token": result["data"]["setup_token"],
-                "first_name": "Jamie", "last_name": "Lee", "password": "BlueKettle42!", "confirm": "BlueKettle42!"}
+                "first_name": "Jamie", "last_name": "Lee", "password": "blue kettle 42", "confirm": "blue kettle 42"}
         body.update(overrides)
         status, result = self.call("/api/auth/register/finish", body)
         if status == 200:
@@ -131,19 +132,25 @@ class SignUpTests(unittest.TestCase):
         status, checked = self.call("/api/auth/register/verify", {"email": "nc@example.org", "code": started["data"]["demo_code"]})
         status, done = self.call("/api/auth/register/finish", {
             "email": "nc@example.org", "setup_token": checked["data"]["setup_token"],
-            "first_name": "No", "last_name": "Confirm", "password": "BlueKettle42!",
+            "first_name": "No", "last_name": "Confirm", "password": "blue kettle 42",
         })
         self.assertEqual(status, 200, done)
 
-    def test_staff_password_requires_strong_characters(self):
+    def test_staff_password_is_eight_to_twenty_characters(self):
         self.login("admin")
-        weak = {"action": "create", "name": "New Staff", "email": "new.staff@example.org", "password": "short1a", "role": "admin"}
+        weak = {"action": "create", "first_name": "New", "last_name": "Staff", "email": "new.staff@example.org", "password": "short1a", "role": "admin"}
+        status, result = self.call("/api/staff/save", {**weak, "last_name": "", "password": "campuskey1"})
+        self.assertEqual(status, 400)
+        self.assertIn("last_name", result["fields"])
         status, result = self.call("/api/staff/save", weak)
         self.assertEqual(status, 400)
         self.assertEqual(result["fields"]["password"], result["error"])
         status, result = self.call("/api/staff/save", {**weak, "password": "abcdefghij12345678901"})
         self.assertEqual(status, 400)
-        status, result = self.call("/api/staff/save", {**weak, "password": "CampusKey42!"})
+        status, result = self.call("/api/staff/save", {**weak, "password": "campuskey1"})
+        self.assertEqual(status, 400, result)
+        self.assertIn("student_number", result["fields"])
+        status, result = self.call("/api/staff/save", {**weak, "password": "campuskey1", "student_number": "2025-02-54321"})
         self.assertEqual(status, 200, result)
 
 
@@ -214,7 +221,7 @@ class PhotoUploadTests(unittest.TestCase):
         self.assertEqual(self.upload(sample_image(), "a.png")[0], 401)
 
 
-CLIP_READY = bool(importlib.util.find_spec("sentence_transformers") and importlib.util.find_spec("PIL") and (ROOT / "models" / "clip-ViT-B-32").exists())
+CLIP_READY = bool(importlib.util.find_spec("sentence_transformers") and importlib.util.find_spec("PIL") and CLIP_DIR.exists())
 
 
 class SeedAndReasonTests(unittest.TestCase):
@@ -234,7 +241,7 @@ class SeedAndReasonTests(unittest.TestCase):
         explanation = match["score_details"] if isinstance(match["score_details"], dict) else json.loads(match["score_details"])
         self.assertIn(explanation["method"], ("dino_clip_ai", "dino_ai", "clip_ai", "typed_details"))
         self.assertTrue(explanation["reasons"])
-        self.assertTrue(all({"key", "label", "points", "max"} <= set(item) for item in explanation["reasons"]))
+        self.assertTrue(all({"ok", "text"} <= set(item) for item in explanation["reasons"]))
         self.assertIn("matching_status", data)
 
     def test_without_ai_the_note_says_it_is_not_an_ai_score(self):
@@ -257,10 +264,11 @@ class ClipTests(unittest.TestCase):
             raise unittest.SkipTest("CLIP is installed but could not load.")
 
     def test_same_photo_scores_higher_than_a_different_one(self):
+        from lyfind.matching import clip_image_vec
         adapter = self.adapter
-        owner = adapter.embed_image(str(ROOT / "demo_images" / "backpack-owner.jpg"))
-        same = adapter.embed_image(str(ROOT / "demo_images" / "backpack-found.jpg"))
-        other = adapter.embed_image(str(ROOT / "demo_images" / "phone-found.jpg"))
+        owner = clip_image_vec(adapter, str(ROOT / "demo_images" / "backpack-owner.jpg"))
+        same = clip_image_vec(adapter, str(ROOT / "demo_images" / "backpack-found.jpg"))
+        other = clip_image_vec(adapter, str(ROOT / "demo_images" / "phone-found.jpg"))
 
         def cosine(a, b):
             return sum(x * y for x, y in zip(a, b)) / ((sum(x * x for x in a) ** .5) * (sum(y * y for y in b) ** .5))

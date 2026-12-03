@@ -7,7 +7,7 @@ from math import isfinite
 from pathlib import Path
 from threading import RLock
 
-from matching import MatchingService
+from lyfind.matching import MatchingService, PHOTO_MISMATCH
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODELS = ("gemini-4-argon", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
@@ -307,57 +307,51 @@ class GeminiClientAdapter:
 
 
 class GeminiMatchingService(MatchingService):
-    """Proposal five-clue matcher backed by Google AI Studio (Gemini)."""
+    """Matcher backed by Google AI Studio (Gemini) using Kenneth's MatchingService scoring pipeline."""
 
     method = "gemini_ai"
-    STRONG_PHOTO_SIMILARITY = 0.78
 
-    def __init__(self, adapter, weights=None):
-        super().__init__(weights)
+    def __init__(self, adapter, weights=None, calibration=None):
+        super().__init__(weights, calibration)
         self._adapter = adapter
+        self._last_desc_sim = None
+        self._last_summary = ""
 
-    def compare(self, report, item):
-        score, level, _ = self.evaluate(report, item)
-        return score, level
-
-    def evaluate(self, report, item):
-        if str(report.get("category") or "").strip().casefold() != str(item.get("category") or "").strip().casefold():
-            return 0.0, "hidden", {}
-        details = self.explain(report, item)
-        score, level = self._label(details["total"], details["strong_caveat"])
-        return score, level, details
-
-    def _strong_caveat(self, report, item, parts, photo_similarity, same_physical_item, has_owner_photo):
-        if report["date_lost"] > item["date_found"]:
-            return "The reported loss date is after the found date."
-        typed_agreement = sum((parts[key] or 0) > 0 for key in ("color", "brand", "place"))
-        description_agrees = self.weights.description > 0 and (parts["description"] or 0) >= self.weights.description / 2
-        if has_owner_photo and photo_similarity is not None and self.weights.photo > 0:
-            if not same_physical_item or photo_similarity < self.STRONG_PHOTO_SIMILARITY:
-                return "Gemini judged that the owner and CSA photos do not agree closely enough for a Strong match."
-            if not description_agrees and typed_agreement < 2:
-                return "The photo needs support from the descriptions or at least two typed details."
-        elif not description_agrees or typed_agreement < 2:
-            return "Without an owner photo comparison, Strong needs agreeing descriptions and at least two of color, brand and place."
-        return None
-
-    def explain(self, report, item):
+    def visual_signals(self, report, item):
         has_owner_photo = bool(report.get("photo_path") and Path(report["photo_path"]).is_file())
         has_item_photo = bool(item.get("photo_path") and Path(item["photo_path"]).is_file())
-        result = self._adapter.compare_pair(report, item)
+        self._last_desc_sim = None
+        self._last_summary = ""
+        try:
+            result = self._adapter.compare_pair(report, item)
+        except Exception as exc:
+            return {"source": "none", "raw": {}}, f"Gemini AI check was unavailable ({type(exc).__name__}); typed details were used."
 
-        parts = self.typed_parts(report, item)
-        parts["description"] = self.weights.description * result["description_similarity"]
-        source = "owner_photo" if (has_owner_photo and has_item_photo) else ("owner_description" if has_item_photo else "not_used")
-        parts["photo"] = (self.weights.photo * result["photo_similarity"]) if (has_item_photo and result["photo_similarity"] is not None) else None
+        self._last_desc_sim = result.get("description_similarity")
+        self._last_summary = str(result.get("summary") or "").strip()
+        out = {"source": "none", "raw": {}}
+        photo_sim = result.get("photo_similarity")
+        if photo_sim is not None and has_owner_photo and has_item_photo:
+            sim = round(float(photo_sim), 3)
+            out["photo"] = sim
+            out["raw"]["photo"] = round(float(photo_sim), 4)
+            out["source"] = "owner_photo"
+            if result.get("same_physical_item"):
+                out["relation"] = "same"
+            elif sim < PHOTO_MISMATCH:
+                out["relation"] = "different"
+            else:
+                out["relation"] = "lookalike"
+        elif photo_sim is not None and has_item_photo:
+            sim = round(float(photo_sim), 3)
+            out["text_image"] = sim
+            out["raw"]["owner_words_vs_item_photo"] = round(float(photo_sim), 4)
+            out["source"] = "owner_description"
+        return out, self._last_summary
 
-        details = self.summarize(parts, source, report)
-        used_model = getattr(self._adapter, "last_model", None) or self._adapter.model
-        details["photo_model"] = f"Gemini ({used_model})" if parts["photo"] is not None else None
-        typed_note = details["statement"]
-        summary = result["summary"]
-        details["statement"] = " ".join(part for part in (summary, typed_note) if part)
-        details["strong_caveat"] = self._strong_caveat(
-            report, item, parts, result["photo_similarity"], result["same_physical_item"], has_owner_photo
-        )
-        return details
+    def _blend_description(self, report, item, words):
+        if self._last_desc_sim is None:
+            return words
+        if words is None:
+            return round(self._last_desc_sim, 3)
+        return round(max(words, 0.35 * words + 0.65 * self._last_desc_sim), 3)

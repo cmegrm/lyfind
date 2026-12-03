@@ -11,6 +11,8 @@ STATUS_LABELS = {
     "released": "Handed back",
     "unclaimed": "Not claimed",
     "step1_pending": "Under review",
+    "information_required": "More information needed",
+    "canceled": "Canceled",
     "step2_pending": "Office visit next",
     "verified": "Ready to approve",
     "approved": "Ready to hand over",
@@ -111,7 +113,7 @@ def future_date():
 
 
 def old_date():
-    return "That date is more than 3 months ago. Choose a more recent day."
+    return "That date is more than 1 month ago. Choose a more recent day."
 
 
 def permission_denied(action):
@@ -126,13 +128,13 @@ def known_category(value):
 
 def claim_stage(status):
     """Index of the current step: 0 reported, 1 matched, 2 verified, 3 released."""
-    if status == "rejected":
+    if status in {"rejected", "canceled"}:
         return None
     if status == "released":
         return 3
     if status in {"verified", "approved"}:
         return 2
-    if status in {"step1_pending", "step2_pending"}:
+    if status in {"step1_pending", "information_required", "step2_pending"}:
         return 1
     return 0
 

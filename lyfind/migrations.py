@@ -6,7 +6,6 @@ from lyfind.users import split_display_name
 
 # (table, column, definition). Fresh databases get these from schema.sql; older ones get them here.
 NEW_COLUMNS = (
-    ("items", "board_published", "INTEGER NOT NULL DEFAULT 0 CHECK(board_published IN (0,1))"),
     ("matches", "score_details", "TEXT NOT NULL DEFAULT '{}'"),
     ("users", "email_verified", "INTEGER NOT NULL DEFAULT 1"),
     ("users", "student_number", "TEXT NOT NULL DEFAULT ''"),
@@ -36,7 +35,6 @@ NEW_INDEXES = (
     "CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires)",
     "CREATE INDEX IF NOT EXISTS audit_when ON audit_logs(created_at)",
-    "CREATE INDEX IF NOT EXISTS ai_match_cache_created ON ai_match_cache(created_at)",
 )
 
 
@@ -51,39 +49,43 @@ class SchemaMigrator:
 
     def upgrade(self):
         self.add_missing_columns()
-        self.upgrade_email_codes()
         self.normalize_display_name()
         self.normalize_claim_answers()
-        if 'board_type' in self.columns('items'):
-            # Preserve the existing CSA-curated listings on their first upgrade.
-            version = self.connection.execute('PRAGMA user_version').fetchone()[0]
-            if version < 11:
-                self.connection.execute("UPDATE items SET board_published=1 WHERE board_type<>''")
         for statement in NEW_INDEXES:
             self.connection.execute(statement)
 
-    def upgrade_email_codes(self):
-        row = self.connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='email_codes'"
-        ).fetchone()
-        if not row or not row["sql"] or "'reset'" in row["sql"]:
-            return
-        self.connection.execute("""CREATE TABLE email_codes_v13 (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT NOT NULL COLLATE NOCASE,
-            purpose TEXT NOT NULL CHECK(purpose IN ('school','signup','reset')),
-            salt TEXT NOT NULL,
-            code_hash TEXT NOT NULL,
-            expires REAL NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            used INTEGER NOT NULL DEFAULT 0,
-            requested REAL NOT NULL
-        )""")
-        self.connection.execute("""INSERT INTO email_codes_v13(id,email,purpose,salt,code_hash,expires,attempts,used,requested)
-            SELECT id,email,purpose,salt,code_hash,expires,attempts,used,requested FROM email_codes""")
-        self.connection.execute("DROP TABLE email_codes")
-        self.connection.execute("ALTER TABLE email_codes_v13 RENAME TO email_codes")
-        self.connection.execute("CREATE INDEX IF NOT EXISTS email_codes_lookup ON email_codes(email, purpose, id)")
+    def rebuild_users(self, schema):
+        self._rebuild_table(schema, "users")
+
+    def _rebuild_table(self, schema, table):
+        conn = self.connection
+        statement = schema.split(f"CREATE TABLE IF NOT EXISTS {table} (", 1)[1].split("\n);", 1)[0]
+        replacement = f"{table}_upgrade"
+        conn.execute(f"CREATE TABLE {replacement} (" + statement + "\n)")
+        names = ",".join(f'"{row["name"]}"' for row in conn.execute(f"PRAGMA table_info({replacement})"))
+        sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+        conn.execute(f"INSERT INTO {replacement}({names}) SELECT {names} FROM {table}")
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {replacement} RENAME TO {table}")
+        if sequence:
+            current = conn.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+            if current:
+                conn.execute("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name=?", (sequence[0], table))
+            else:
+                conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)", (table, sequence[0]))
+
+    def rebuild_claim_states(self, schema):
+        self._rebuild_table(schema, "claims")
+        conn = self.connection
+        # Dropping claims removes its triggers and indexes. Reuse the canonical SQL.
+        for prefix in ("CREATE UNIQUE INDEX IF NOT EXISTS one_active_claim_per_item",
+                       "CREATE UNIQUE INDEX IF NOT EXISTS one_release_per_item",
+                       "CREATE INDEX IF NOT EXISTS claim_attempts",
+                       "CREATE TRIGGER IF NOT EXISTS claim_status_guard",
+                       "CREATE TRIGGER IF NOT EXISTS approval_guard"):
+            rest = schema.split(prefix, 1)[1]
+            end = " END;" if "TRIGGER" in prefix else ";"
+            conn.execute(prefix + rest.split(end, 1)[0] + end)
 
     def add_missing_columns(self):
         for table, column, definition in NEW_COLUMNS:

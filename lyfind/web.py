@@ -9,20 +9,22 @@ import mimetypes
 import os
 import secrets
 import socket
+import sqlite3
+import traceback
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from lyfind.users import require_permission
+from lyfind.submissions import Submission
 from lyfind.auth import AuthService
 from lyfind.domain import DomainError
 from lyfind.language import decorate
 from lyfind.services import Service
-from lyfind.support import SupportService
-from lyfind.workspace_maintenance import WorkspaceMaintenance
-from desktop_launcher import start
-from threading import Lock, Thread
 from lyfind.storage import resolve_upload
+from lyfind.workflows.inventory import default_holding_days
+from lyfind.workflows.reports import lost_extra_photo_limit
 
 
 def instance_id(root):
@@ -104,11 +106,12 @@ def is_private_lan_host(host):
 
 def _configured_allowed_hosts():
     hosts = []
-    raw = os.environ.get("ALLOWED_HOSTS", "")
-    for item in raw.split(","):
-        cleaned = request_hostname(item)
-        if cleaned:
-            hosts.append(cleaned)
+    for raw_var in ("ALLOWED_HOSTS", "LYFIND_ALLOWED_HOSTS"):
+        raw = os.environ.get(raw_var, "")
+        for item in raw.split(","):
+            cleaned = request_hostname(item)
+            if cleaned:
+                hosts.append(cleaned)
     for env_key in ("RENDER_EXTERNAL_HOSTNAME", "RAILWAY_PUBLIC_DOMAIN", "PYTHONANYWHERE_DOMAIN"):
         cleaned = request_hostname(os.environ.get(env_key, ""))
         if cleaned:
@@ -185,84 +188,36 @@ def probe_host(bind_host):
     return "127.0.0.1" if bind_is_all_interfaces(bind_host) else bind_host
 
 class Application:
-    def __init__(self, db, root, demo_mode=True, upload_dir=None, setup_key=None, launch_id=None):
+    def __init__(self, db, root, demo_mode=True):
         self.root = Path(root)
-        self.upload_dir = Path(upload_dir) if upload_dir is not None else self.root / "data" / "uploads"
-        self.setup_key = setup_key if not demo_mode else None
-        self.launch_id = launch_id
-        self.testing_lock = Lock()
-        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_dir = self.root / "data" / "uploads"
+        self.upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db, self.demo_mode = db, demo_mode
         self.service = Service(db, upload_dir=self.upload_dir)
-        self.service.prepare_matching()
-        if self.service.ai.status().get("local_only", True):
-            self.service.matching.run_matching_unlocked()
-        else:
-            Thread(target=self._run_startup_matching_safe, daemon=True).start()
+        if self.service.prepare_matching():
+            with self.service._tx() as conn:
+                self.service._run_matching(conn)
         self.auth = AuthService(db, demo_mode=demo_mode)
-        self.support = SupportService(db)
-        self.maintenance = WorkspaceMaintenance(db, self.root, self.upload_dir, demo_mode)
-
-    def _run_startup_matching_safe(self):
-        try:
-            self.service.matching.run_matching_unlocked()
-        except Exception:
-            pass
-
-    def testing_available(self, handler):
-        return bool(self.launch_id and not self.demo_mode and handler.client_address[0] == '127.0.0.1')
 
     def handle(self, handler, method, path, session, user, data):
         if method == "GET":
             if path == "/api/config":
                 return {"demo_mode": self.demo_mode, "microsoft_enabled": self.auth.microsoft_enabled,
                         "smtp_enabled": self.auth.smtp_enabled, "school_email_ready": self.auth.can_send_codes,
-                        "school_domains": sorted(self.auth.school_domains), "csrf_token": session["csrf"],
-                        "setup_required": bool(self.setup_key and not self.auth.has_admin()),
-                        "testing_available": self.testing_available(handler)}
+                        "school_domains": sorted(self.auth.school_domains), "default_holding_days": default_holding_days(),
+                        "lost_extra_photo_limit": lost_extra_photo_limit(),
+                        "csrf_token": session["csrf"]}
             if path == "/api/session":
                 return {"user": user_json(user), "csrf_token": session["csrf"]}
             if path == "/api/dashboard":
                 self.require_login(user)
-                result = decorate(self.service.dashboard(user))
-                if user.role == 'admin':
-                    result['can_reset_demo'] = self.maintenance.can_reset
-                return result
-            if path == '/api/support':
-                self.require_login(user)
-                return self.support.overview(user)
-            if path.startswith('/api/support/threads/'):
-                self.require_login(user)
-                return self.support.thread(user, integer({'id': path.rsplit('/',1)[-1]}, 'id'))
+                return decorate(self.service.dashboard(user))
         if method == "POST":
-            if path == '/api/testing/open':
-                if not self.testing_available(handler):
-                    raise DomainError('Open the local desktop launcher to use the testing shortcut.', 403)
-                with self.testing_lock:
-                    return {'url': start(self.root, browser=False, demo=True)}
-            if path == '/api/auth/setup-admin':
-                key = data.get('setup_key')
-                if (not self.setup_key or not isinstance(key, str)
-                        or handler.client_address[0] != '127.0.0.1'
-                        or not hmac.compare_digest(key, self.setup_key)):
-                    raise DomainError('Open the desktop launcher to create the first administrator.', 403)
-                user = self.auth.setup_first_admin(data)
-                self.setup_key = None
-                handler.new_cookie = self.auth.sign_in(session, user)
-                return {'user': user_json(user), 'csrf_token': session['csrf']}
-            ip = client_ip(handler)
-            if path == '/api/auth/guest/request':
-                return self.auth.request_guest_code(data.get('email'), ip)
-            if path == '/api/auth/guest/verify':
-                user = self.auth.verify_guest_code(data.get('email'), data.get('code'), ip)
-                handler.cookie_lifetime = 30*86400 if data.get('remember_browser') is True else 8*3600
-                handler.new_cookie = self.auth.sign_in(session, user, lifetime=handler.cookie_lifetime)
-                desk_saved = self.service.claim_desk_holds(user)
-                return {'user': user_json(user), 'csrf_token': session['csrf'], 'desk_saved': desk_saved}
             if path == "/api/auth/demo":
                 user = self.auth.demo_login(data.get("role"))
                 handler.new_cookie = self.auth.sign_in(session, user)
                 return {"user": user_json(user), "csrf_token": session["csrf"]}
+            ip = client_ip(handler)
             if path == "/api/auth/school/request":
                 return self.auth.request_school_code(data.get("email", ""), ip)
             if path == "/api/auth/school/verify":
@@ -270,21 +225,13 @@ class Application:
             if path == "/api/auth/school/password":
                 user = self.auth.set_school_password(
                     data.get("email", ""), data.get("setup_token", ""), data.get("password", ""), data.get("confirm"),
-                    data.get("name", ""), ip, data.get("first_name", ""), data.get("middle_name", ""),
-                    data.get("last_name", ""), data.get("suffix", ""), data.get("phone", ""))
+                    ip=ip, first_name=data.get("first_name", ""), middle_name=data.get("middle_name", ""),
+                    last_name=data.get("last_name", ""), suffix=data.get("suffix", ""), phone=data.get("phone", ""),
+                    account_number=data.get("student_number", ""))
                 handler.new_cookie = self.auth.sign_in(session, user)
                 return {"user": user_json(user), "csrf_token": session["csrf"]}
             if path == "/api/auth/login":
                 user = self.auth.password_login(data.get("email", ""), data.get("password", ""), ip)
-                handler.new_cookie = self.auth.sign_in(session, user)
-                return {"user": user_json(user), "csrf_token": session["csrf"]}
-            if path == "/api/auth/reset/request":
-                return self.auth.request_password_reset(data.get("email", ""), ip)
-            if path == "/api/auth/reset/verify":
-                return self.auth.verify_password_reset(data.get("email", ""), data.get("code", ""), ip)
-            if path == "/api/auth/reset/password":
-                user = self.auth.finish_password_reset(
-                    data.get("email", ""), data.get("setup_token", ""), data.get("password", ""), data.get("confirm"), ip)
                 handler.new_cookie = self.auth.sign_in(session, user)
                 return {"user": user_json(user), "csrf_token": session["csrf"]}
             if path == "/api/auth/register":
@@ -297,7 +244,7 @@ class Application:
                 user = self.auth.finish_guest(
                     data.get("email", ""), data.get("setup_token", ""), data.get("password", ""), data.get("confirm"),
                     ip, data.get("phone", ""), data.get("first_name", ""), data.get("middle_name", ""),
-                    data.get("last_name", ""), data.get("suffix", ""), data.get("name", ""))
+                    data.get("last_name", ""), data.get("suffix", ""))
                 desk_saved = self.service.claim_desk_holds(user)
                 handler.new_cookie = self.auth.sign_in(session, user)
                 return {"user": user_json(user), "csrf_token": session["csrf"], "desk_saved": desk_saved}
@@ -316,46 +263,49 @@ class Application:
                 return self.service.change_password(user, data)
             if path == "/api/uploads":
                 return self.save_upload(user, data)
-            if path == "/api/ai/describe-photo":
-                return self.describe_photo(user, data)
-            if path == '/api/support/send':
-                return self.support.send(user, data)
-            if path == '/api/maintenance/backup':
-                return self.maintenance.backup(user)
-            if path == '/api/maintenance/reset-demo':
-                result = self.maintenance.reset_demo(user, data.get('confirmed'))
-                handler.new_cookie = ''
-                return result
-            if path == '/api/maintenance/clear-demo':
-                result = self.maintenance.clear_demo(user, data.get('confirmed'))
-                handler.new_cookie = ''
-                return result
             s = self.service
             routes = {
+                "/api/feedback": lambda: s.submit_feedback(user, data),
                 "/api/reports/lost": lambda: s.create_lost_report(user, data),
                 "/api/reports/lost-for-guest": lambda: s.create_lost_report_for_guest(user, data, self.auth, ip),
                 "/api/reports/desk-hold": lambda: s.desk_hold_status(user, integer(data, "hold_id")),
                 "/api/reports/found": lambda: s.create_found_report(user, data),
-                "/api/items/board": lambda: s.set_board_listing(user, integer(data, 'item_id'), data),
                 "/api/items/receive": lambda: s.receive_item(user, data),
                 "/api/matching/run": lambda: s.run_matching(user),
+                "/api/matches/feedback": lambda: s.record_match_feedback(user, integer(data, "match_id"), data.get("judgment"), data.get("revision")),
                 "/api/matches/decide": lambda: s.decide_match(user, integer(data, "match_id"), boolean(data, "confirmed")),
+                "/api/claims/request-information": lambda: s.claims.request_information(user, integer(data, "claim_id"), data),
+                "/api/claims/respond": lambda: s.claims.respond_to_information(user, integer(data, "claim_id"), data),
+                "/api/claims/cancel": lambda: s.claims.cancel(user, integer(data, "claim_id")),
                 "/api/claims/submit": lambda: s.submit_claim(user, data),
                 "/api/claims/online": lambda: s.verify_online(user, integer(data, "claim_id"), boolean(data, "passed"), data.get("reason", "")),
                 "/api/claims/consent": lambda: s.record_consent(user, integer(data, "claim_id"), data),
                 "/api/claims/in-person": lambda: s.verify_in_person(user, integer(data, "claim_id"), boolean(data, "passed"), data.get("reason", "")),
                 "/api/claims/approve": lambda: s.approve_claim(user, integer(data, "claim_id"), data),
-                "/api/claims/release": lambda: s.release_item(user, integer(data, "claim_id")),
+                "/api/claims/release": lambda: s.release_item(user, integer(data, "claim_id"), data),
+                "/api/items/export": lambda: s.export_inventory(user),
                 "/api/items/expire": lambda: s.expire_items(user),
                 "/api/staff/save": lambda: s.manage_staff(user, data),
                 "/api/reports/review": lambda: s.review_report(user, data),
                 "/api/users/block": lambda: s.set_blocked(user, integer(data, "user_id"), boolean(data, "blocked"), data.get("reason", "")),
                 "/api/users/password": lambda: s.set_person_password(user, data),
+                "/api/users/profile": lambda: s.edit_member_profile(user, data),
+                "/api/users/sessions/end": lambda: s.end_member_sessions(user, data),
                 "/api/roster/save": lambda: s.roster_save(user, data),
-                "/api/roster/preview": lambda: s.roster_import(user, data.get("csv", ""), preview_only=True),
-                "/api/roster/import": lambda: s.roster_import(user, data.get("csv", ""), expected=data.get("preview")) ,
+                "/api/roster/import": lambda: s.roster_import(user, data.get("csv", "")),
             }
             if path in routes:
+                admin_permission = {
+                    "/api/staff/save": "manage_staff",
+                    "/api/users/block": "manage_accounts",
+                    "/api/users/password": "manage_accounts",
+                    "/api/users/profile": "manage_accounts",
+                    "/api/users/sessions/end": "manage_accounts",
+                    "/api/roster/save": "manage_roster",
+                    "/api/roster/import": "manage_roster",
+                }.get(path)
+                if admin_permission:
+                    require_permission(user, admin_permission)
                 return routes[path]()
         raise DomainError("This page or action does not exist.", 404)
 
@@ -378,45 +328,28 @@ class Application:
             raise DomainError("The image could not be read.") from None
         if not raw or len(raw) > 5 * 1024 * 1024:
             raise DomainError("That photo is too big. Choose one that is 5 MB or smaller.")
-        mime, ext = inspect_photo(raw)
+        mime, ext = inspect_photo(raw, require_decoder=not self.demo_mode)
         name = Path(str(data.get("name", "image"))).name[:180]
         path = self.upload_dir / (secrets.token_hex(24) + ext)
         try:
             with self.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                submission = Submission(conn, user, "upload", data)
+                if submission.result is not None:
+                    return submission.result
                 if kind in {"claimant_photo", "id_photo", "signature"}:
                     claim = conn.execute("SELECT status,in_person_consent FROM claims WHERE id=?", (claim_id,)).fetchone()
                     if not claim or claim["status"] not in {"step2_pending", "verified"} or not claim["in_person_consent"]:
                         raise DomainError("This claim is no longer ready for evidence capture.")
-                path.write_bytes(raw)
+                with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as photo:
+                    photo.write(raw)
                 cur = conn.execute("INSERT INTO uploads(owner_id,kind,path,mime,original_name,claim_id) VALUES(?,?,?,?,?,?)",
                                    (user.id, kind, path.name, mime, name, claim_id))
                 file_id = cur.lastrowid
+                return submission.save({"id": file_id, "url": f"/api/files/{file_id}"}, "id", "url")
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        return {"id": file_id, "url": f"/api/files/{file_id}"}
-
-    def describe_photo(self, user, data):
-        content = str(data.get("content", ""))
-        if not content:
-            raise DomainError("Choose a photo first.")
-        if len(content) > 7 * 1024 * 1024:
-            raise DomainError("That photo is too big. Choose one that is 5 MB or smaller.", 413)
-        try:
-            raw = base64.b64decode(content, validate=True)
-        except (ValueError, binascii.Error):
-            raise DomainError("The image could not be read.") from None
-        if not raw or len(raw) > 5 * 1024 * 1024:
-            raise DomainError("That photo is too big. Choose one that is 5 MB or smaller.")
-        inspect_photo(raw)
-        if not os.environ.get("GEMINI_API_KEY", "").strip():
-            raise DomainError("Gemini AI auto-fill is not set up on this server.", 503)
-        from lyfind.gemini_matching import GeminiClientAdapter
-        try:
-            return GeminiClientAdapter().describe_photo_bytes(raw)
-        except Exception:
-            raise DomainError("Gemini could not read that photo right now. You can still type the details manually.", 503) from None
 
 
 # JPEG magic also covers iPhone Live Photo stills (MPO). HEIC is refused with a clearer message.
@@ -440,12 +373,14 @@ def sniff_photo_kind(raw):
     raise DomainError("Use a JPEG, PNG, or WebP photo. Other file types are not accepted.")
 
 
-def inspect_photo(raw):
+def inspect_photo(raw, *, require_decoder=False):
     kind = sniff_photo_kind(raw)
     mime, ext, formats = _PHOTO_KINDS[kind]
     try:
         from PIL import Image
     except ImportError:
+        if require_decoder:
+            raise DomainError("Photo checking is temporarily unavailable. Contact CSA.", 503) from None
         return mime, ext
     try:
         with Image.open(io.BytesIO(raw)) as image:
@@ -507,7 +442,7 @@ def make_handler(app):
             if self.new_cookie is not None:
                 via_https = trust_proxy_enabled() and (self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https")
                 secure = "; Secure" if (os.environ.get("COOKIE_SECURE", "0") == "1" or via_https) else ""
-                self.send_header("Set-Cookie", f"{'reunite_test_session' if app.demo_mode else 'csa_session'}={self.new_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={self.cookie_lifetime if self.new_cookie else 0}{secure}")
+                self.send_header("Set-Cookie", f"csa_session={self.new_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={28800 if self.new_cookie else 0}{secure}")
 
         def json_response(self, status, data=None, error=None, fields=None):
             body = {"ok": error is None, **({"data": data} if error is None else {"error": error})}
@@ -527,6 +462,12 @@ def make_handler(app):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
         def do_GET(self):
             self.dispatch("GET")
 
@@ -535,29 +476,18 @@ def make_handler(app):
 
         def dispatch(self, method):
             self.new_cookie = None
-            self.cookie_lifetime = 8*3600
             try:
-                with app.maintenance.request():
-                    return self.dispatch_request(method)
-            except DomainError as exc:
-                self.json_response(exc.status, error=str(exc))
-
-        def dispatch_request(self, method):
-            try:
-                # Restrict Host to localhost or private LAN IPs (not public names — DNS rebinding).
+                # Public names require an explicit deployment allowlist.
                 if not host_is_allowed(self.headers.get("Host", ""), self.server.server_address[0]):
                     raise DomainError("This host is not allowed.", 403)
                 if method == 'GET' and urlparse(self.path).path == '/api/health':
-                    return self.json_response(200, {'application':'reunite','instance':instance_id(app.root),'pid':os.getpid(),
-                                                    'mode':'test' if app.demo_mode else 'live',
-                                                    'launch_id':app.launch_id,
-                                                    'setup_required':bool(app.setup_key and not app.auth.has_admin())})
+                    return self.json_response(200, {'application':'lyfind','instance':instance_id(app.root),'pid':os.getpid(), 'database':getattr(app.db, 'backend', 'sqlite')})
                 cookies = SimpleCookie()
                 try:
                     cookies.load(self.headers.get("Cookie", ""))
                 except Exception:
                     cookies = SimpleCookie()
-                token = cookies.get("reunite_test_session" if app.demo_mode else "csa_session")
+                token = cookies.get("csa_session")
                 session, self.new_cookie = app.auth.session(token.value if token else "")
                 user = app.auth.current_user(session)
                 parsed = urlparse(self.path)
@@ -566,14 +496,23 @@ def make_handler(app):
                     origin = self.headers.get("Origin")
                     if origin and urlparse(origin).netloc != self.headers.get("Host"):
                         raise DomainError("This request came from another site.", 403)
-                    if not hmac.compare_digest(self.headers.get("X-CSRF-Token", ""), session["csrf"]):
+                    csrf = self.headers.get("X-CSRF-Token", "")
+                    if csrf and user is None and path.startswith("/api/") and not path.startswith("/api/auth/"):
+                        app.require_login(user)
+                    if not csrf.isascii() or not hmac.compare_digest(csrf, session["csrf"]):
                         raise DomainError("Refresh the page and try again.", 403)
-                    length = int(self.headers.get("Content-Length", "0"))
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        raise DomainError("The submitted data has an invalid length.") from None
                     if length < 0 or length > 9 * 1024 * 1024:
                         raise DomainError("This request is too large.", 413)
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        raise DomainError("The submitted data was incomplete.")
                     try:
-                        data = json.loads(self.rfile.read(length) or b"{}")
-                    except (ValueError, UnicodeError):
+                        data = json.loads(raw or b"{}")
+                    except (ValueError, RecursionError):
                         raise DomainError("The submitted data is invalid.") from None
                     if not isinstance(data, dict):
                         raise DomainError("The submitted data must be an object.")
@@ -583,6 +522,39 @@ def make_handler(app):
                     result = app.auth.microsoft_finish(session, {k: v[0] for k, v in parse_qs(parsed.query).items()})
                     self.new_cookie = app.auth.sign_in(session, result)
                     return self.redirect("/")
+                if method == "GET" and path.startswith("/inventory/"):
+                    parts = path.split("/")
+                    if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] not in ("label", "qr.png")):
+                        raise DomainError("This inventory link was not found.", 404)
+                    item_id = integer({"item": parts[2]}, "item")
+                    if len(parts) == 3 and user is None:
+                        return self.redirect(f"/?inventory={item_id}")
+                    app.require_login(user)
+                    app.service.inventory.inventory_reference(user, item_id)
+                    if len(parts) == 3:
+                        return self.redirect(f"/?inventory={item_id}")
+                    if parts[3] == "label":
+                        label = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+                        <meta name="viewport" content="width=device-width, initial-scale=1">
+                        <title>LyFind inventory label {item_id:06d}</title><link rel="stylesheet" href="/style.css?v=443"><link rel="stylesheet" href="/glass.css?v=443">
+                        <main class="inventory-label"><div class="label-card"><p class="label-brand">LyFind · CSA inventory</p><h1>{item_id:06d}</h1>
+                        <img src="/inventory/{item_id}/qr.png" alt="Scan to open inventory item {item_id}" width="220" height="220">
+                        <p class="label-instruction">Scan to open the inventory record</p><p class="label-security">Authorized CSA account required</p></div>
+                        <div class="label-tools"><button class="btn primary" id="print-label" type="button">Print label</button><a class="btn secondary" href="/inventory/{item_id}">Open record</a></div><p class="label-help">Print at actual size. Keep the QR code clear and unobstructed.</p></main><script src="/label.js"></script></html>"""
+                        return self.content_response(label.encode(), "text/html; charset=utf-8")
+                    try:
+                        import segno
+                    except ImportError as error:
+                        raise DomainError("QR labels require the configured QR package.", 503) from error
+                    scheme = "https" if os.getenv("COOKIE_SECURE") == "1" else "http"
+                    origin = os.getenv("LYFIND_QR_ORIGIN") or f"{scheme}://{self.headers['Host']}"
+                    url = urlparse(origin)
+                    if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+                            or url.path not in {"", "/"} or url.params or url.query or url.fragment):
+                        raise DomainError("The QR origin is misconfigured. Contact CSA.", 503)
+                    buffer = io.BytesIO()
+                    segno.make_qr(origin.rstrip("/") + f"/inventory/{item_id}", error="m").save(buffer, kind="png", scale=7)
+                    return self.content_response(buffer.getvalue(), "image/png")
                 if method == "GET" and path.startswith("/api/files/"):
                     app.require_login(user)
                     file_id = integer({"id": path.rsplit("/", 1)[-1]}, "id")
@@ -600,7 +572,7 @@ def make_handler(app):
                     return self.file_response(app.root / "static" / "assets" / name, kind, cache=True)
                 if method == "GET" and path in BRAND_FILES:
                     return self.file_response(app.root / "static" / path[1:], BRAND_FILES[path], cache=True)
-                if method == "GET" and path in ("/", "/index.html", "/boot.js", "/app.js", "/style.css", "/support.js", "/support.css", "/accessibility.js", "/accessibility.css", "/report-composer.js", "/report-composer.css"):
+                if method == "GET" and path in ("/", "/index.html", "/app.js", "/theme.js", "/style.css", "/glass.css", "/label.js"):
                     target = app.root / "static" / ("index.html" if path == "/" else path[1:])
                     return self.file_response(target, mimetypes.guess_type(str(target))[0] or "text/plain")
                 raise DomainError("This page does not exist.", 404)
@@ -613,15 +585,23 @@ def make_handler(app):
                 self.json_response(getattr(exc, "status", 400), error=str(exc), fields=getattr(exc, "fields", None))
             except (ValueError, TypeError, KeyError):
                 self.json_response(400, error="Please check the submitted fields.")
-            except Exception:
-                import traceback
+            except (BrokenPipeError, ConnectionResetError):
+                raise
+            except Exception as exc:
+                # Python versions vary in whether sqlite exceptions expose an error code.
+                if isinstance(exc, sqlite3.OperationalError) and str(exc) in {
+                    "database is locked", "database table is locked"
+                }:
+                    return self.json_response(503, error="LyFind is busy. Wait a moment and try again.")
                 traceback.print_exc()
-                self.json_response(500, error="The action could not be completed. Please check the local server log.")
+                self.json_response(500, error="LyFind could not complete this request. If it keeps happening, contact CSA.")
 
         def file_response(self, target, mime, cache=False):
             if not target.is_file():
                 raise DomainError("This file is unavailable.", 404)
-            raw = target.read_bytes()
+            return self.content_response(target.read_bytes(), mime, cache)
+
+        def content_response(self, raw, mime, cache=False):
             self.send_response(200)
             self.headers_common(mime, cache=cache)
             self.send_header("Content-Length", str(len(raw)))
@@ -630,7 +610,7 @@ def make_handler(app):
     return Handler
 
 
-def serve(app, host="127.0.0.1", port=8765):
+def serve(app, host="127.0.0.1", port=8765, open_browser=False):
     server = ThreadingHTTPServer((host, port), make_handler(app))
     print("LyFind is ready. Open it in a browser — this is a local website, not an App Store app.", flush=True)
     print(f"This computer:  http://127.0.0.1:{port}", flush=True)
@@ -648,7 +628,11 @@ def serve(app, host="127.0.0.1", port=8765):
         print("Other devices cannot connect (listening on this computer only). For the same Wi-Fi, start with: python3 main.py --lan", flush=True)
     else:
         print(f"Network address:  http://{host}:{port}", flush=True)
-    print("Demonstration mode (sample accounts enabled). Fictional records; codes appear on screen when email is disconnected." if app.demo_mode else "Live mode", flush=True)
+    print("Demonstration mode (sample accounts enabled). Sign-in codes are emailed, not shown on screen." if app.demo_mode else "Live mode", flush=True)
+    if open_browser:
+        import threading
+        import webbrowser
+        threading.Thread(target=webbrowser.open, args=(f"http://127.0.0.1:{port}/",), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

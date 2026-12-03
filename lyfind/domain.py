@@ -28,10 +28,11 @@ class Item:
 
 
 class Claim:
-    _NEXT = {"step1_pending": {"step2_pending", "rejected"},
-             "step2_pending": {"verified", "rejected"},
-             "verified": {"approved", "rejected"},
-             "approved": {"released"}, "rejected": set(), "released": set()}
+    _NEXT = {"step1_pending": {"step2_pending", "information_required", "rejected", "canceled"},
+             "information_required": {"step1_pending", "rejected", "canceled"},
+             "step2_pending": {"verified", "rejected", "canceled"},
+             "verified": {"approved", "rejected", "canceled"},
+             "approved": {"released", "canceled"}, "rejected": set(), "canceled": set(), "released": set()}
 
     def __init__(self, claim_id, status="step1_pending", consent=False):
         if status not in self._NEXT:

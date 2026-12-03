@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
     CASE WHEN trim(suffix) != '' THEN ' ' || trim(suffix) ELSE '' END
  )) VIRTUAL,
  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
- role TEXT NOT NULL CHECK(role IN ('student','professor','guest','admin')),
+ role TEXT NOT NULL CHECK(role IN ('student','professor','guest','staff','admin')),
  password_hash TEXT,
  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
  blocked INTEGER NOT NULL DEFAULT 0 CHECK(blocked IN (0,1)),
@@ -23,6 +23,13 @@ CREATE TABLE IF NOT EXISTS users (
  suffix TEXT NOT NULL DEFAULT '',
  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 );
+CREATE TABLE IF NOT EXISTS feedback (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ user_id INTEGER NOT NULL REFERENCES users(id),
+ message TEXT NOT NULL CHECK(length(message) BETWEEN 1 AND 2000),
+ created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE INDEX IF NOT EXISTS feedback_user_date ON feedback(user_id, created_at);
 CREATE TABLE IF NOT EXISTS uploads (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  owner_id INTEGER NOT NULL REFERENCES users(id),
@@ -64,7 +71,6 @@ CREATE TABLE IF NOT EXISTS items (
  brand TEXT NOT NULL DEFAULT '', place TEXT NOT NULL, date_found TEXT NOT NULL,
  private_details TEXT NOT NULL, photo_id INTEGER REFERENCES uploads(id),
  status TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available','under_verification','released','unclaimed')),
- board_published INTEGER NOT NULL DEFAULT 0 CHECK(board_published IN (0,1)),
  received_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
  unclaimed_after_days INTEGER NOT NULL DEFAULT 30 CHECK(unclaimed_after_days > 0)
 );
@@ -81,13 +87,48 @@ CREATE TABLE IF NOT EXISTS matches (
  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
  UNIQUE(report_id,item_id)
 );
+-- Additional custody photographs leave the primary inventory photograph in place.
+CREATE TABLE IF NOT EXISTS item_photos (
+ item_id INTEGER NOT NULL REFERENCES items(id),
+ upload_id INTEGER NOT NULL UNIQUE REFERENCES uploads(id),
+ position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 3),
+ PRIMARY KEY(item_id, position)
+);
+CREATE TABLE IF NOT EXISTS matching_runs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ actor_id INTEGER NOT NULL REFERENCES users(id),
+ configuration TEXT NOT NULL,
+ created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE TABLE IF NOT EXISTS matching_run_results (
+ run_id INTEGER NOT NULL REFERENCES matching_runs(id),
+ report_id INTEGER NOT NULL REFERENCES lost_reports(id),
+ item_id INTEGER NOT NULL REFERENCES items(id),
+ score REAL NOT NULL CHECK(score BETWEEN 0 AND 100),
+ level TEXT NOT NULL CHECK(level IN ('strong','possible','lower')),
+ method TEXT NOT NULL,
+ PRIMARY KEY(run_id, report_id, item_id)
+);
+-- Store the pair independently of the ephemeral suggestions table.
+CREATE TABLE IF NOT EXISTS match_feedback (
+ report_id INTEGER NOT NULL REFERENCES lost_reports(id),
+ item_id INTEGER NOT NULL REFERENCES items(id),
+ reviewer_id INTEGER NOT NULL REFERENCES users(id),
+ judgment TEXT NOT NULL CHECK(judgment IN ('same','different','uncertain')),
+ score REAL NOT NULL CHECK(score BETWEEN 0 AND 100),
+ scoring_version INTEGER,
+ method TEXT NOT NULL,
+ model TEXT NOT NULL,
+ created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+ PRIMARY KEY(report_id, item_id, reviewer_id)
+);
 CREATE TABLE IF NOT EXISTS claims (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  claimant_id INTEGER NOT NULL REFERENCES users(id),
  item_id INTEGER NOT NULL REFERENCES items(id),
  report_id INTEGER NOT NULL REFERENCES lost_reports(id),
  online_consent INTEGER NOT NULL CHECK(online_consent IN (0,1)),
- status TEXT NOT NULL DEFAULT 'step1_pending' CHECK(status IN ('step1_pending','step2_pending','verified','approved','rejected','released')),
+ status TEXT NOT NULL DEFAULT 'step1_pending' CHECK(status IN ('step1_pending','information_required','step2_pending','verified','approved','rejected','canceled','released')),
  online_verified_by INTEGER REFERENCES users(id),
  in_person_verified_by INTEGER REFERENCES users(id),
  in_person_consent INTEGER NOT NULL DEFAULT 0 CHECK(in_person_consent IN (0,1)),
@@ -109,9 +150,26 @@ CREATE TABLE IF NOT EXISTS claim_answers (
  PRIMARY KEY (claim_id, question)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_claim_per_item ON claims(item_id)
- WHERE status IN ('step1_pending','step2_pending','verified','approved');
+ WHERE status IN ('step1_pending','information_required','step2_pending','verified','approved');
 CREATE UNIQUE INDEX IF NOT EXISTS one_release_per_item ON claims(item_id) WHERE status='released';
 CREATE INDEX IF NOT EXISTS claim_attempts ON claims(claimant_id,item_id,status);
+CREATE TABLE IF NOT EXISTS claim_information (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ claim_id INTEGER NOT NULL REFERENCES claims(id),
+ requested_by INTEGER NOT NULL REFERENCES users(id),
+ prompt TEXT NOT NULL,
+ requested_at TEXT NOT NULL,
+ response TEXT,
+ responded_at TEXT,
+ CHECK((response IS NULL) = (responded_at IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_information_request ON claim_information(claim_id) WHERE response IS NULL;
+CREATE TABLE IF NOT EXISTS lost_report_photos (
+ report_id INTEGER NOT NULL REFERENCES lost_reports(id),
+ upload_id INTEGER NOT NULL UNIQUE REFERENCES uploads(id),
+ position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 3),
+ PRIMARY KEY(report_id, position)
+);
 CREATE TABLE IF NOT EXISTS notifications (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  user_id INTEGER NOT NULL REFERENCES users(id),
@@ -134,7 +192,7 @@ CREATE TABLE IF NOT EXISTS login_limits (
 CREATE TABLE IF NOT EXISTS email_codes (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  email TEXT NOT NULL COLLATE NOCASE,
- purpose TEXT NOT NULL CHECK(purpose IN ('school','signup','reset')),
+ purpose TEXT NOT NULL CHECK(purpose IN ('school','signup')),
  salt TEXT NOT NULL, code_hash TEXT NOT NULL,
  expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0,
  requested REAL NOT NULL
@@ -177,10 +235,11 @@ CREATE TRIGGER IF NOT EXISTS item_status_guard BEFORE UPDATE OF status ON items
  BEGIN SELECT RAISE(ABORT,'Invalid item status transition'); END;
 CREATE TRIGGER IF NOT EXISTS claim_status_guard BEFORE UPDATE OF status ON claims
  WHEN NEW.status != OLD.status AND NOT (
- (OLD.status='step1_pending' AND NEW.status IN ('step2_pending','rejected')) OR
- (OLD.status='step2_pending' AND NEW.status IN ('verified','rejected')) OR
- (OLD.status='verified' AND NEW.status IN ('approved','rejected')) OR
- (OLD.status='approved' AND NEW.status='released'))
+ (OLD.status='step1_pending' AND NEW.status IN ('step2_pending','information_required','rejected','canceled')) OR
+ (OLD.status='information_required' AND NEW.status IN ('step1_pending','rejected','canceled')) OR
+ (OLD.status='step2_pending' AND NEW.status IN ('verified','rejected','canceled')) OR
+ (OLD.status='verified' AND NEW.status IN ('approved','rejected','canceled')) OR
+ (OLD.status='approved' AND NEW.status IN ('released','canceled')))
  BEGIN SELECT RAISE(ABORT,'Invalid claim status transition'); END;
 CREATE TRIGGER IF NOT EXISTS approval_guard BEFORE UPDATE OF status ON claims
  WHEN NEW.status IN ('verified','approved','released') AND
@@ -188,37 +247,12 @@ CREATE TRIGGER IF NOT EXISTS approval_guard BEFORE UPDATE OF status ON claims
  (NEW.status IN ('approved','released') AND (NEW.in_person_verified_by IS NULL OR NEW.claimant_photo IS NULL OR NEW.id_photo IS NULL OR NEW.signature IS NULL)))
  BEGIN SELECT RAISE(ABORT,'Verification consent and evidence are required'); END;
 
-CREATE TABLE IF NOT EXISTS guest_visit_contacts (
- user_id INTEGER PRIMARY KEY REFERENCES users(id),
- email TEXT NOT NULL CHECK(length(email) BETWEEN 3 AND 254)
-);
-CREATE TABLE IF NOT EXISTS support_messages (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS submission_receipts (
  user_id INTEGER NOT NULL REFERENCES users(id),
- sender_id INTEGER NOT NULL REFERENCES users(id),
- author_role TEXT NOT NULL CHECK(author_role IN ('student','professor','guest','admin')),
- body TEXT NOT NULL CHECK(length(body) BETWEEN 1 AND 2000),
+ operation TEXT NOT NULL,
+ submission_id TEXT NOT NULL,
+ payload_hash TEXT NOT NULL,
+ receipt TEXT NOT NULL,
  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
- CHECK((author_role = 'admin' AND sender_id <> user_id) OR (author_role <> 'admin' AND sender_id = user_id))
-);
-CREATE INDEX IF NOT EXISTS support_messages_thread ON support_messages(user_id,id);
-CREATE INDEX IF NOT EXISTS support_messages_sender_time ON support_messages(sender_id,created_at);
-
--- A retried report must return its first result, even if the original reply was lost.
-CREATE TABLE IF NOT EXISTS report_receipts (
- user_id INTEGER NOT NULL REFERENCES users(id),
- kind TEXT NOT NULL CHECK(kind IN ('lost','found')),
- submission_key TEXT NOT NULL CHECK(length(submission_key) BETWEEN 16 AND 128),
- data_hash TEXT NOT NULL,
- report_id INTEGER NOT NULL,
- created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
- PRIMARY KEY(user_id,kind,submission_key)
-);
-
--- Persistent AI comparison cache so unchanged report/item pairs do not repeat API or model calls.
-CREATE TABLE IF NOT EXISTS ai_match_cache (
- cache_key TEXT PRIMARY KEY,
- method TEXT NOT NULL,
- result_json TEXT NOT NULL,
- created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+ PRIMARY KEY(user_id, operation, submission_id)
 );

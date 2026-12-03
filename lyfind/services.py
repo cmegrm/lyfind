@@ -3,6 +3,8 @@
 The web layer and demo keep using Service. Start here, then open the workflow
 module for the task you want to understand. No dynamic method dispatch is used.
 """
+from lyfind.submissions import Submission
+from lyfind.domain import DomainError
 from lyfind.workflows.base import AuditLog, WorkflowBase, WorkflowContext
 from lyfind.workflows.reports import ReportService
 from lyfind.workflows.inventory import InventoryService
@@ -25,6 +27,28 @@ class Service(WorkflowBase):
         self.claims = ClaimService(context)
         self.accounts = AccountService(context)
         self.overview = DashboardService(context)
+
+    def submit_feedback(self, user, data):
+        user = self._guard(user, "view_own")
+        message = data.get("message")
+        message = message.strip() if isinstance(message, str) else ""
+        if not message:
+            raise DomainError("Enter your feedback.", field="message")
+        if len(message) > 2000:
+            raise DomainError("Use 2,000 characters or fewer.", field="message")
+        with self._tx() as conn:
+            submission = Submission(conn, user, "feedback", data)
+            if submission.result is not None:
+                return submission.result
+            recent = conn.execute(
+                "SELECT COUNT(*) FROM feedback WHERE user_id=? "
+                "AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')",
+                (user.id,),
+            ).fetchone()[0]
+            if recent >= 10:
+                raise DomainError("You have reached the feedback limit. Try again later.", 429)
+            row = conn.execute("INSERT INTO feedback(user_id, message) VALUES(?,?)", (user.id, message))
+            return submission.save({"id": row.lastrowid}, "id")
 
     def prepare_matching(self):
         """Load the optional local AI before handling requests."""
@@ -51,8 +75,8 @@ class Service(WorkflowBase):
     def receive_item(self, admin, data):
         return self.inventory.receive_item(admin, data)
 
-    def set_board_listing(self, admin, item_id, data):
-        return self.inventory.set_board_listing(admin, item_id, data)
+    def export_inventory(self, staff):
+        return self.inventory.export_inventory(staff)
 
     def expire_items(self, admin):
         return self.inventory.expire_items(admin)
@@ -65,6 +89,9 @@ class Service(WorkflowBase):
 
     def run_matching(self, admin):
         return self.matching.run_matching(admin)
+
+    def record_match_feedback(self, admin, match_id, judgment, revision):
+        return self.matching.record_feedback(admin, match_id, judgment, revision)
 
     def decide_match(self, admin, match_id, confirmed):
         return self.matching.decide_match(admin, match_id, confirmed)
@@ -84,8 +111,8 @@ class Service(WorkflowBase):
     def approve_claim(self, admin, claim_id, data):
         return self.claims.approve_claim(admin, claim_id, data)
 
-    def release_item(self, admin, claim_id):
-        return self.claims.release_item(admin, claim_id)
+    def release_item(self, admin, claim_id, data=None):
+        return self.claims.release_item(admin, claim_id, data)
 
     def manage_staff(self, admin, data):
         return self.accounts.manage_staff(admin, data)
@@ -96,6 +123,12 @@ class Service(WorkflowBase):
     def set_person_password(self, admin, data):
         return self.accounts.set_person_password(admin, data)
 
+    def edit_member_profile(self, admin, data):
+        return self.accounts.edit_member_profile(admin, data)
+
+    def end_member_sessions(self, admin, data):
+        return self.accounts.end_member_sessions(admin, data)
+
     def update_profile(self, user, data):
         return self.accounts.update_profile(user, data)
 
@@ -105,8 +138,8 @@ class Service(WorkflowBase):
     def roster_save(self, admin, data):
         return self.accounts.roster_save(admin, data)
 
-    def roster_import(self, admin, text, **options):
-        return self.accounts.roster_import(admin, text, **options)
+    def roster_import(self, admin, text):
+        return self.accounts.roster_import(admin, text)
 
     def dashboard(self, user):
         return self.overview.dashboard(user)

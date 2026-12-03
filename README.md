@@ -1,25 +1,24 @@
 # LyFind — Campus Lost & Found (LPU Cavite CSA)
 
 A clean, modern web app for reporting, matching, and returning lost items at **LPU Cavite (Center for Student Affairs)**.  
-For visual slides of every screen and the AI flow, open **[LyFind_Website_Showcase.pdf](LyFind_Website_Showcase.pdf)**.
+For visual overview slides, see **[LyFind_Website_Showcase.pdf](LyFind_Website_Showcase.pdf)**.
 
 ---
 
 ## Key Features
 
-- **Clean Editorial Design + Pure Black Dark Mode:** Light Mode (`#FFFFFF`) and matching Pure Black Dark Mode (`#0B0B0C`), responsive across desktop and mobile, with blended logos and quick theme/accessibility controls in the bottom-right corner.
-- **Google Gemini AI Matching & Photo Auto-Fill:** Compares photos, descriptions, and private clues using Google Gemini (`store=False` so Google does not save student photos or clues), with automatic offline backup matching if there is no internet.
-  - **Fill details with AI:** Upload a photo first to auto-fill Kind, Color, Brand, and Description.
-  - **Match Score Weights:** Description `30%`, Photo `30%`, Color `15%`, Brand `15%`, Place & Date `10%` (`60%+` Strong, `40%–59%` Possible; CSA staff always make the final call).
-- **Digital Claim Pass & Handover Receipt:** Printable `LYF-CLM-...` pass with owner details, ID reminder, and CSA office hours.
-- **CSA Staff Desk & Campus Hotspots:** Unified *Needs attention* queue, top 5 campus hotspot buildings with recovery rate, shared **Contact CSA / CSA inbox**, and a **Start Fresh (0 reports)** button in Demo Administration.
-- **Demo & Live Modes:** Sample accounts (`•••` quick switcher) run in an isolated demo database (`data/demo.sqlite3`) without touching real records.
+- **Sidebar Workspace & Quick Corner Controls:** Responsive sidebar workspace with Light and Dark themes (under **Accessibility** or via the 1-click bottom-right sun/moon toggle).
+- **Bottom-Right Demo Switcher (`⋯`):** In Demo mode, click the **three dots (`⋯`)** in the bottom-right corner to switch immediately between **Student**, **Professor**, **Guest**, and **CSA Admin** using sample records in `data/demo.sqlite3`.
+- **Google Gemini AI Matching + Caching:** Compares photos, descriptions, and private owner marks via Google AI Studio (`GEMINI_API_KEY`, `store=False` so photos and private clues are not retained) and caches results in `ai_match_cache` so repeated matching runs stay fast and protect API limits. Automatically falls back to local DINOv2/CLIP or typed details when offline.
+- **SQLite & Optional MySQL 8.4:** Runs on SQLite out of the box (`--sqlite`), and supports MySQL 8.4 (`--mysql`, snapshot backups, and recovery tools).
+- **QR Inventory Labels:** Printable inventory labels and QR codes powered by `segno` (`/inventory/<id>/label` and `/inventory/<id>/qr.png`).
+- **24/7 Cloud Hosting (Render Ready):** Ready for Gunicorn/Render via `wsgi.py`, `render.yaml`, and `requirements-web.txt`.
 
 ---
 
 ## Quick Start (Run Locally)
 
-1. Install **Python 3.10+**, open a terminal in this folder, and install dependencies:
+1. Install **Python 3.10+**, open a terminal in this folder, and install web dependencies:
    ```bash
    python -m venv .venv
    .venv\Scripts\activate
@@ -30,38 +29,24 @@ For visual slides of every screen and the AI flow, open **[LyFind_Website_Showca
    ```bash
    python main.py --demo
    ```
-   *(Or double-click `START_CSA.bat` on Windows for live desktop launch.)*
+   Open **http://127.0.0.1:8765/** (or pass `--port 8766`). Double-click `START_CSA.bat` on Windows for live desktop launch.
 
 ---
 
 ## Publish Online 24/7 (Render Blueprint)
 
 1. Push this repo to GitHub (`.env`, `.venv/`, `data/`, and `*.log` stay excluded via `.gitignore`).
-2. In **Render → New Blueprint Instance**, select your GitHub repo (`render.yaml` configures Python, Gunicorn, Demo mode, and security headers automatically).
-3. Paste your `GEMINI_API_KEY` in Render Environment Variables and deploy. Full details are in [docs/PUBLISH_ONLINE.md](docs/PUBLISH_ONLINE.md).
+2. In **Render → New Blueprint Instance**, select your GitHub repo (`render.yaml` configures Python, Gunicorn, Demo mode, `TRUST_PROXY=1`, and security headers automatically).
+3. Add your `GEMINI_API_KEY` in Render Environment Variables and deploy. Full instructions are in [docs/PUBLISH_ONLINE.md](docs/PUBLISH_ONLINE.md).
 
 ---
 
-## Categorized Project Map
+## Project Map
 
 | Category | Key Files & Folders | What They Do |
 | --- | --- | --- |
-| **Frontend / Website UI** | `static/app.js`, `static/style.css`, `static/support.css`, `static/index.html`, `static/boot.js`, `static/assets/` | Renders all screens, Light/Dark themes, slideshows, report forms, support chat, and real campus photos. |
-| **Backend & AI Engine** | `lyfind/web.py`, `lyfind/gemini_matching.py`, `lyfind/ai_runtime.py`, `lyfind/auth.py`, `lyfind/workflows/`, `lyfind/workspace_maintenance.py`, `lyfind/database.py` | Handles web routes, Gemini multimodal matching & photo auto-fill, sign-in/security, SQLite storage, and backups/resets. |
-| **Launch & Hosting** | `main.py`, `wsgi.py`, `render.yaml`, `requirements-web.txt`, `START_CSA.bat`, `.env.example` | Starts the app locally (`--demo` or live) or online via Gunicorn/Render. |
-| **Presentation & Docs** | `LyFind_Website_Showcase.pdf`, `docs/PUBLISH_ONLINE.md`, `docs/` | 7-page team showcase deck, hosting instructions, architecture notes, and user guides. |
-| **Automated Tests & Tools** | `tests/`, `scripts/`, `Tools/` | 61+ automated unit/static/integration tests, demo runner scripts, and Windows helper shortcuts. |
-
-> **Compatibility Note:** Top-level root Python/SQL files (`matching.py`, `web.py`, `services.py`, `schema.sql`, etc.) stay at the project root so older scripts and automated test imports continue working seamlessly alongside `lyfind/`.
-
----
-
-## Verification
-
-Run the frontend, Gemini/online, and integration suites:
-
-```bash
-python -m unittest discover -s tests -p "test_frontend_static.py"
-python -m unittest discover -s tests -p "test_gemini_and_online.py"
-python -m unittest discover -s tests -p "test_current_integration.py"
-```
+| **Frontend UI** | `static/index.html`, `static/app.js`, `static/style.css`, `static/glass.css`, `static/theme.js`, `static/label.js`, `static/assets/` | Renders all screens, Light/Dark themes, Accessibility settings, bottom-right theme & demo switcher, and label printing. |
+| **Backend & AI Engine** | `lyfind/web.py`, `lyfind/gemini_matching.py`, `lyfind/ai_runtime.py`, `lyfind/matching.py`, `lyfind/workflows/` | Handles routes, Gemini multimodal matching & match caching (`ai_match_cache`), local AI fallback, and claim workflows. |
+| **Database & Recovery** | `lyfind/database.py`, `lyfind/schema.sql`, `lyfind/migrations.py`, `lyfind/mysql_database.py`, `lyfind/recovery.py` | Manages SQLite (default) and optional MySQL 8.4 storage, schema migrations, and backups. |
+| **Launch & Hosting** | `main.py`, `wsgi.py`, `render.yaml`, `requirements-web.txt`, `.env.example` | Starts the server locally (`--demo`, `--live`, `--mysql`) or via Gunicorn/Render. |
+| **Tests & Docs** | `tests/`, `docs/PUBLISH_ONLINE.md`, `docs/` | Automated UI, workflow, security, database, and Gemini AI tests plus setup guides. |

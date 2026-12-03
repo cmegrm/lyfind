@@ -59,3 +59,27 @@ class Claim:
         if status in {"verified", "approved", "released"} and not self.__consent:
             raise InvalidStateChange("Start the office check before this step.")
         self.__status = status
+
+    def to_dict(self):
+        """Export only essential claim state needed to rebuild the object."""
+        return {
+            "claim_id": self.claim_id,
+            "status": self.__status,
+            "consent": self.__consent,
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        """Reconstruct a validated Claim object from parsed JSON data."""
+        if not isinstance(data, dict):
+            raise ValueError("Invalid serialized claim record.")
+        claim_id = data.get("claim_id")
+        status = data.get("status")
+        consent = data.get("consent")
+        if isinstance(claim_id, bool) or not isinstance(claim_id, int) or claim_id < 1:
+            raise ValueError("Invalid claim_id in serialized claim record.")
+        if not isinstance(status, str):
+            raise ValueError("Invalid status in serialized claim record.")
+        if not isinstance(consent, bool):
+            raise ValueError("Invalid consent flag in serialized claim record.")
+        return cls(claim_id=claim_id, status=status, consent=consent)

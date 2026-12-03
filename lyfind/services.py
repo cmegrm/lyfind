@@ -7,6 +7,7 @@ from pathlib import Path
 from lyfind.submissions import Submission
 from lyfind.domain import DomainError
 from lyfind.file_records import LostReportFileStore
+from lyfind.serialization import ClaimJsonStore
 from lyfind.workflows.base import AuditLog, WorkflowBase, WorkflowContext
 from lyfind.workflows.reports import ReportService
 from lyfind.workflows.inventory import InventoryService
@@ -19,7 +20,7 @@ from lyfind.workflows.dashboard import DashboardService
 class Service(WorkflowBase):
     """Compose the services while keeping the public application interface stable."""
 
-    def __init__(self, db, upload_dir=None, matcher=None, record_log_path=None):
+    def __init__(self, db, upload_dir=None, matcher=None, record_log_path=None, claim_json_path=None):
         context = WorkflowContext(db, upload_dir, matcher)
         super().__init__(context)
         self.matching = MatchService(context)
@@ -31,6 +32,8 @@ class Service(WorkflowBase):
         self.overview = DashboardService(context)
         default_log = (Path(upload_dir).parent / "lost_reports_log.txt") if upload_dir else Path("data/lost_reports_log.txt")
         self.file_records = LostReportFileStore(record_log_path or default_log)
+        default_json = (Path(upload_dir).parent / "claims_state.json") if upload_dir else Path("data/claims_state.json")
+        self.claim_store = ClaimJsonStore(claim_json_path or default_json)
 
     def submit_feedback(self, user, data):
         user = self._guard(user, "view_own")
@@ -72,6 +75,12 @@ class Service(WorkflowBase):
 
     def read_lost_reports_text(self):
         return self.file_records.read_records()
+
+    def save_claims_json(self, claims):
+        return self.claim_store.save_claims(claims)
+
+    def load_claims_json(self):
+        return self.claim_store.load_claims()
 
     def create_lost_report_for_guest(self, staff, data, auth=None, ip='local'):
         return self.reports.create_lost_report_for_guest(staff, data, auth, ip)

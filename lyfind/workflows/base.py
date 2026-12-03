@@ -74,13 +74,14 @@ class WorkflowBase:
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
-            conn.commit()
         except sqlite3.IntegrityError as error:
             conn.rollback()
             raise DomainError("That step was already completed, or it conflicts with another saved record.") from error
         except Exception:
             conn.rollback()
             raise
+        else:
+            conn.commit()
         finally:
             conn.close()
 

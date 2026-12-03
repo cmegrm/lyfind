@@ -3,8 +3,10 @@
 The web layer and demo keep using Service. Start here, then open the workflow
 module for the task you want to understand. No dynamic method dispatch is used.
 """
+from pathlib import Path
 from lyfind.submissions import Submission
 from lyfind.domain import DomainError
+from lyfind.file_records import LostReportFileStore
 from lyfind.workflows.base import AuditLog, WorkflowBase, WorkflowContext
 from lyfind.workflows.reports import ReportService
 from lyfind.workflows.inventory import InventoryService
@@ -17,7 +19,7 @@ from lyfind.workflows.dashboard import DashboardService
 class Service(WorkflowBase):
     """Compose the services while keeping the public application interface stable."""
 
-    def __init__(self, db, upload_dir=None, matcher=None):
+    def __init__(self, db, upload_dir=None, matcher=None, record_log_path=None):
         context = WorkflowContext(db, upload_dir, matcher)
         super().__init__(context)
         self.matching = MatchService(context)
@@ -27,6 +29,8 @@ class Service(WorkflowBase):
         self.claims = ClaimService(context)
         self.accounts = AccountService(context)
         self.overview = DashboardService(context)
+        default_log = (Path(upload_dir).parent / "lost_reports_log.txt") if upload_dir else Path("data/lost_reports_log.txt")
+        self.file_records = LostReportFileStore(record_log_path or default_log)
 
     def submit_feedback(self, user, data):
         user = self._guard(user, "view_own")
@@ -55,7 +59,19 @@ class Service(WorkflowBase):
         return self.ai.prepare()
 
     def create_lost_report(self, user, data):
-        return self.reports.create_lost_report(user, data)
+        saved = self.reports.create_lost_report(user, data)
+        # Safely append a readable copy to the text log without affecting the saved database record.
+        self.file_records.append_record(saved)
+        return saved
+
+    def export_lost_reports_text(self, admin):
+        self._guard(admin, "view_inventory")
+        with self.db.connect() as conn:
+            rows = [dict(row) for row in conn.execute("SELECT * FROM lost_reports ORDER BY id")]
+        return self.file_records.write_records(rows)
+
+    def read_lost_reports_text(self):
+        return self.file_records.read_records()
 
     def create_lost_report_for_guest(self, staff, data, auth=None, ip='local'):
         return self.reports.create_lost_report_for_guest(staff, data, auth, ip)

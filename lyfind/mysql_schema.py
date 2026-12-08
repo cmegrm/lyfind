@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 from functools import lru_cache
 
-from lyfind.mysql_database import SCHEMA_VERSION, TABLES
+from lyfind.mysql_database import SCHEMA_VERSION, TABLES, sql_for_mysql
 
 
 @lru_cache(maxsize=1)
@@ -70,7 +70,7 @@ def table_ddl(table, prefix):
             column += 'BIGINT'
         elif kind == 'REAL':
             column += 'DOUBLE'
-        elif name in indexed or pk or name in {'status', 'role', 'level', 'judgment', 'purpose'}:
+        elif name in indexed or pk or name in {'status', 'role', 'level', 'judgment', 'purpose', 'method'}:
             column += 'VARCHAR(255)'
             if name in {'email', 'guest_email'}:
                 column += ' COLLATE utf8mb4_unicode_ci'
@@ -122,6 +122,47 @@ def trigger_definitions(prefix):
                               f"  END IF;\nEND")
 
 
+def view_definitions(prefix):
+    """Translate canonical read-only SQL views into prefixed MySQL 8.4 views."""
+    source = Path(__file__).with_name('schema.sql').read_text()
+    for match in re.finditer(r'CREATE VIEW IF NOT EXISTS (\w+) AS\s*(.*?);', source, re.S):
+        name, body = match.groups()
+        translated = sql_for_mysql(' '.join(body.split()), prefix)
+        yield prefix + name, f"CREATE OR REPLACE VIEW `{prefix}{name}` AS\n{translated}"
+
+
+def export_mysql_ddl(prefix='lyfind_'):
+    """Render a standalone MySQL 8.4 InnoDB DDL script matching the live database."""
+    lines = [
+        "-- LyFind CSA Lost & Found Management System",
+        "-- MySQL 8.4 InnoDB DDL generated from lyfind/schema.sql via lyfind/mysql_schema.py",
+        "",
+    ]
+    for table in TABLES:
+        lines.append(table_ddl(table, prefix) + ";")
+        lines.append("")
+    lines.append("-- Foreign Key Constraints")
+    for table, column, parent, key, on_delete in foreign_keys():
+        constraint = f"{prefix}{table}_{column}_fk"
+        clause = f" ON DELETE CASCADE" if on_delete == "CASCADE" else ""
+        lines.append(
+            f"ALTER TABLE `{prefix}{table}` ADD CONSTRAINT `{constraint}` "
+            f"FOREIGN KEY (`{column}`) REFERENCES `{prefix}{parent}` (`{key}`){clause};"
+        )
+    lines.append("")
+    lines.append("-- Workflow & Audit Integrity Triggers")
+    lines.append("DELIMITER //")
+    for _, definition in trigger_definitions(prefix):
+        lines.append(definition + " //")
+    lines.append("DELIMITER ;")
+    lines.append("")
+    lines.append("-- Operational Read-Only Views")
+    for _, definition in view_definitions(prefix):
+        lines.append(definition + ";")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def initialize_schema(conn, prefix):
     conn._raw_execute(f'CREATE TABLE IF NOT EXISTS `{prefix}schema_version` (id INT PRIMARY KEY,version INT NOT NULL) ENGINE=InnoDB')
     version = conn._raw_execute(f'SELECT version FROM `{prefix}schema_version` WHERE id=1').fetchone()
@@ -131,6 +172,8 @@ def initialize_schema(conn, prefix):
         installed = {row[0] for row in conn._raw_execute('SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()')}
         if any(name not in installed for name, _ in trigger_definitions(prefix)):
             raise RuntimeError('MySQL safeguards are missing. Restore the administrator-installed triggers before starting LyFind.')
+        for _, definition in view_definitions(prefix):
+            conn._raw_execute(definition)
         return
     # DDL implicitly commits in MySQL. Each step can safely resume after failure;
     # the schema version is written only after every constraint is installed.
@@ -145,5 +188,7 @@ def initialize_schema(conn, prefix):
         exists = conn._raw_execute('SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME=%s', (name,)).fetchone()
         if not exists:
             conn._raw_execute(definition)
+    for _, definition in view_definitions(prefix):
+        conn._raw_execute(definition)
     conn._raw_execute(f'CREATE TABLE IF NOT EXISTS `{prefix}migration` (source VARCHAR(255) PRIMARY KEY,completed_at VARCHAR(32) NOT NULL,summary LONGTEXT NOT NULL) ENGINE=InnoDB')
     conn._raw_execute(f'INSERT INTO `{prefix}schema_version` VALUES(1,%s)', (SCHEMA_VERSION,))

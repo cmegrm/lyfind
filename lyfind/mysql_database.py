@@ -14,6 +14,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 TABLES = tuple(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', Path(__file__).with_name('schema.sql').read_text()))
+VIEWS = tuple(re.findall(r'CREATE VIEW IF NOT EXISTS (\w+)', Path(__file__).with_name('schema.sql').read_text()))
 TOKEN = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\b[A-Za-z_][A-Za-z_0-9]*\b|\?")
 
 
@@ -72,7 +73,7 @@ def sql_for_mysql(sql, prefix):
         if value == '?':
             return '%s'
         # Result aliases are API field names, even when named after a table.
-        if value.lower() in TABLES and not re.search(r'\bAS\s*$', sql[:match.start()], flags=re.I):
+        if (value.lower() in TABLES or value.lower() in VIEWS) and not re.search(r'\bAS\s*$', sql[:match.start()], flags=re.I):
             return '`' + prefix + value.lower() + '`'
         return value
     return TOKEN.sub(token, sql)

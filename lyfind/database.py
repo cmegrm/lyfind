@@ -63,13 +63,18 @@ class Database:
             if rebuild_claims or rebuild_users:
                 # Preserve child rows while replacing parent CHECK constraints.
                 conn.execute("PRAGMA foreign_keys = OFF")
-            conn.executescript("BEGIN IMMEDIATE;\n" + schema)
+                for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='view'").fetchall():
+                    conn.execute(f'DROP VIEW IF EXISTS "{row[0]}"')
+            core_schema, _, view_schema = schema.partition("CREATE VIEW IF NOT EXISTS")
+            conn.executescript("BEGIN IMMEDIATE;\n" + core_schema)
             migrator = SchemaMigrator(conn)
             migrator.upgrade()
             if rebuild_users:
                 migrator.rebuild_users(schema)
             if rebuild_claims:
                 migrator.rebuild_claim_states(schema)
+            if view_schema:
+                conn.executescript("CREATE VIEW IF NOT EXISTS" + view_schema)
             if (rebuild_claims or rebuild_users) and conn.execute("PRAGMA foreign_key_check").fetchone():
                 raise sqlite3.IntegrityError("The schema upgrade would leave an invalid reference.")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

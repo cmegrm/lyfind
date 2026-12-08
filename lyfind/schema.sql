@@ -256,3 +256,45 @@ CREATE TABLE IF NOT EXISTS submission_receipts (
  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
  PRIMARY KEY(user_id, operation, submission_id)
 );
+
+CREATE TABLE IF NOT EXISTS ai_match_cache (
+ cache_key TEXT PRIMARY KEY,
+ method TEXT NOT NULL,
+ details TEXT NOT NULL
+);
+
+CREATE VIEW IF NOT EXISTS vw_available_items AS
+SELECT i.id AS item_id, i.found_report_id, i.category, i.description, i.color, i.brand,
+       i.place, i.date_found, i.received_at, i.unclaimed_after_days,
+       u.email AS recorded_by_email, p.path AS photo_path
+FROM items i
+JOIN users u ON i.recorded_by = u.id
+LEFT JOIN uploads p ON i.photo_id = p.id
+WHERE i.status = 'available';
+
+CREATE VIEW IF NOT EXISTS vw_open_lost_reports AS
+SELECT r.id AS report_id, r.owner_id, u.email AS owner_email, u.role AS owner_role,
+       r.category, r.description, r.color, r.brand, r.place, r.date_lost,
+       r.time_lost, r.flagged, r.created_at
+FROM lost_reports r
+JOIN users u ON r.owner_id = u.id
+WHERE r.status = 'open' AND r.hidden = 0;
+
+CREATE VIEW IF NOT EXISTS vw_active_claims AS
+SELECT c.id AS claim_id, c.status AS claim_status, c.claimant_id, u.email AS claimant_email,
+       c.item_id, i.category AS item_category, i.description AS item_description,
+       i.status AS item_status, c.report_id, r.place AS report_place, c.flagged, c.created_at
+FROM claims c
+JOIN users u ON c.claimant_id = u.id
+JOIN items i ON c.item_id = i.id
+JOIN lost_reports r ON c.report_id = r.id
+WHERE c.status IN ('step1_pending','information_required','step2_pending','verified','approved');
+
+CREATE VIEW IF NOT EXISTS vw_pending_matches AS
+SELECT m.id AS match_id, m.report_id, m.item_id, m.score, m.level, m.method,
+       r.category AS report_category, r.place AS report_place,
+       i.category AS item_category, i.place AS item_place, m.created_at
+FROM matches m
+JOIN lost_reports r ON m.report_id = r.id
+JOIN items i ON m.item_id = i.id
+WHERE m.status = 'suggested';

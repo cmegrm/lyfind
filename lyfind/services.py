@@ -82,6 +82,39 @@ class Service(WorkflowBase):
     def load_claims_json(self):
         return self.claim_store.load_claims()
 
+    def clear_demo_data(self, actor=None):
+        """Remove demo reports, items, matches, claims, and uploads while keeping accounts and audit logs."""
+        tables = (
+            "notifications",
+            "claim_information",
+            "claim_answers",
+            "claims",
+            "match_feedback",
+            "matching_run_results",
+            "matching_runs",
+            "matches",
+            "item_photos",
+            "lost_report_photos",
+            "desk_holds",
+            "items",
+            "found_reports",
+            "lost_reports",
+            "feedback",
+            "submission_receipts",
+            "uploads",
+        )
+        with self._tx() as conn:
+            conn.execute("UPDATE uploads SET claim_id=NULL")
+            for table in tables:
+                conn.execute(f"DELETE FROM {table}")
+            has_cache = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_match_cache'"
+            ).fetchone() if getattr(self.db, "backend", "sqlite") == "sqlite" else None
+            if has_cache:
+                conn.execute("DELETE FROM ai_match_cache")
+            AuditLog(conn).record(actor, "DEMO_CLEAR", "Cleared demo reports, items, matches, and claims")
+        return {"cleared": True, "message": "Demo data cleared."}
+
     def create_lost_report_for_guest(self, staff, data, auth=None, ip='local'):
         return self.reports.create_lost_report_for_guest(staff, data, auth, ip)
 

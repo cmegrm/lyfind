@@ -217,6 +217,10 @@ class Application:
                 user = self.auth.demo_login(data.get("role"))
                 handler.new_cookie = self.auth.sign_in(session, user)
                 return {"user": user_json(user), "csrf_token": session["csrf"]}
+            if path == "/api/auth/demo/clear":
+                if not self.demo_mode:
+                    raise DomainError("Demonstration access is disabled.", 404)
+                return self.service.clear_demo_data(user)
             ip = client_ip(handler)
             if path == "/api/auth/school/request":
                 return self.auth.request_school_code(data.get("email", ""), ip)

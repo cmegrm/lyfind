@@ -2924,7 +2924,7 @@ function syncQuickTools() {
 }
 function openDemoAccountsModal() {
   if (!state.config.demo_mode) return;
-  openModal(`<div class="modal-head"><div><p class="form-kicker">Demo workspace</p><h2 id="modal-title">Try a demo account</h2><p>Pick a sample account to sign in or switch roles right away.</p></div><button class="icon-button" type="button" data-action="close-modal" aria-label="Close" title="Close">${svg('close')}</button></div><div class="modal-body quick-accounts">${QUICK_DEMO_ROLES.map(([role, label, email, icon]) => `<button type="button" class="quick-account" data-action="demo-login" data-role="${role}"><span class="quick-account-icon">${svg(icon)}</span><span><strong>${esc(label)}</strong><small>${esc(email)}</small></span>${svg('arrow')}</button>`).join('')}<div style="margin-top:6px;padding-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px"><span class="meta" style="margin:0">Need a blank dashboard for recording?</span><button type="button" class="btn secondary sm" data-action="clear-demo-data">Clear demo data</button></div></div>`);
+  openModal(`<div class="modal-head"><div><p class="form-kicker">Demo workspace</p><h2 id="modal-title">Try a demo account</h2><p>Pick a sample account to sign in or switch roles right away.</p></div><button class="icon-button" type="button" data-action="close-modal" aria-label="Close" title="Close">${svg('close')}</button></div><div class="modal-body quick-accounts">${QUICK_DEMO_ROLES.map(([role, label, email, icon]) => `<button type="button" class="quick-account" data-action="demo-login" data-role="${role}"><span class="quick-account-icon">${svg(icon)}</span><span><strong>${esc(label)}</strong><small>${esc(email)}</small></span>${svg('arrow')}</button>`).join('')}<div style="margin-top:6px;padding-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><button type="button" class="btn secondary sm" data-action="undo-demo-step">Undo last step</button><button type="button" class="btn secondary sm" data-action="clear-demo-data">Clear demo data</button></div></div>`);
 }
 function loginPane(errorBox, microsoft) {
   return `<h1>Welcome back</h1><p class="auth-sub">Sign in with your email and password.</p>${errorBox}
@@ -4193,6 +4193,24 @@ document.addEventListener('click', async event => {
     if (action === 'password-policy') { passwordPolicy(el); return; }
     if (action === 'toggle-theme') { applyTheme(readTheme() === 'dark' ? 'light' : 'dark'); return; }
     if (action === 'quick-demo') { openDemoAccountsModal(); return; }
+    if (action === 'undo-demo-step') {
+      if (!state.config.demo_mode || state.authBusy) return;
+      state.authBusy = true;
+      el.disabled = true;
+      try {
+        const res = await api('/api/auth/demo/undo', {});
+        closeModal();
+        if (state.user) await load();
+        else render();
+        toast(res.message || 'Undid last demo step.');
+      } catch (error) {
+        el.disabled = false;
+        toast(error.message || 'Could not undo last step.', 'error');
+      } finally {
+        state.authBusy = false;
+      }
+      return;
+    }
     if (action === 'clear-demo-data') {
       if (!state.config.demo_mode || state.authBusy) return;
       if (!window.confirm('Clear all demo reports, items, matches, and claims? Demo accounts will stay intact.')) return;

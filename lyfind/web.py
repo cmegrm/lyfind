@@ -221,6 +221,10 @@ class Application:
                 if not self.demo_mode:
                     raise DomainError("Demonstration access is disabled.", 404)
                 return self.service.clear_demo_data(user)
+            if path == "/api/auth/demo/undo":
+                if not self.demo_mode:
+                    raise DomainError("Demonstration access is disabled.", 404)
+                return self.service.undo_demo_step(user)
             ip = client_ip(handler)
             if path == "/api/auth/school/request":
                 return self.auth.request_school_code(data.get("email", ""), ip)

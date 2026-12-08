@@ -115,6 +115,79 @@ class Service(WorkflowBase):
             AuditLog(conn).record(actor, "DEMO_CLEAR", "Cleared demo reports, items, matches, and claims")
         return {"cleared": True, "message": "Demo data cleared."}
 
+    def undo_demo_step(self, actor=None):
+        """Undo the most recent demo workflow step (handover, approval, check, match decision, or item receipt)."""
+        with self._tx() as conn:
+            conn.execute("DELETE FROM submission_receipts")
+            # 1. Undo latest claim step if any claim exists
+            claim = conn.execute("SELECT * FROM claims ORDER BY id DESC LIMIT 1").fetchone()
+            if claim:
+                cid = claim["id"]
+                st = claim["status"]
+                if st == "released":
+                    conn.execute("UPDATE claims SET status='approved', released_by=NULL, released_at=NULL WHERE id=?", (cid,))
+                    conn.execute("UPDATE items SET status='under_verification' WHERE id=?", (claim["item_id"],))
+                    conn.execute("UPDATE lost_reports SET status='open' WHERE id=?", (claim["report_id"],))
+                    msg = f"Undid handover — Claim #{cid} is back to Approved."
+                elif st == "approved":
+                    conn.execute("UPDATE uploads SET claim_id=NULL WHERE claim_id=?", (cid,))
+                    conn.execute(
+                        "UPDATE claims SET status='verified', approved_by=NULL, approved_at=NULL, "
+                        "claimant_photo=NULL, id_photo=NULL, signature=NULL, evidence_captured_at=NULL WHERE id=?",
+                        (cid,),
+                    )
+                    msg = f"Undid approval — Claim #{cid} is back to Verified."
+                elif st == "verified":
+                    conn.execute("UPDATE claims SET status='step2_pending', in_person_verified_by=NULL WHERE id=?", (cid,))
+                    msg = f"Undid office check — Claim #{cid} is back to Office check."
+                elif st == "step2_pending" and claim["in_person_consent"]:
+                    conn.execute(
+                        "UPDATE claims SET in_person_consent=0, consent_at=NULL, consent_purpose=NULL, consent_recorded_by=NULL WHERE id=?",
+                        (cid,),
+                    )
+                    msg = f"Undid office consent — Claim #{cid} is ready for Start office check."
+                elif st == "step2_pending":
+                    conn.execute("UPDATE claims SET status='step1_pending', online_verified_by=NULL WHERE id=?", (cid,))
+                    msg = f"Undid online check — Claim #{cid} is back to Online check."
+                else:
+                    conn.execute("UPDATE uploads SET claim_id=NULL WHERE claim_id=?", (cid,))
+                    conn.execute("DELETE FROM notifications WHERE claim_id=?", (cid,))
+                    conn.execute("DELETE FROM claim_information WHERE claim_id=?", (cid,))
+                    conn.execute("DELETE FROM claim_answers WHERE claim_id=?", (cid,))
+                    conn.execute("DELETE FROM claims WHERE id=?", (cid,))
+                    conn.execute("UPDATE items SET status='available' WHERE id=?", (claim["item_id"],))
+                    msg = f"Undid Claim #{cid} — Item is back to Available."
+                AuditLog(conn).record(actor, "DEMO_UNDO", msg)
+                return {"undone": True, "message": msg}
+
+            # 2. Undo latest confirmed/dismissed match invitation
+            match = conn.execute("SELECT * FROM matches WHERE status IN ('confirmed','dismissed') ORDER BY id DESC LIMIT 1").fetchone()
+            if match:
+                conn.execute("UPDATE matches SET status='suggested', decided_by=NULL WHERE id=?", (match["id"],))
+                conn.execute("DELETE FROM notifications WHERE report_id=?", (match["report_id"],))
+                msg = f"Undid match decision — Match #{match['id']} is back to Suggested."
+                AuditLog(conn).record(actor, "DEMO_UNDO", msg)
+                return {"undone": True, "message": msg}
+
+            # 3. Undo latest received item -> return its found_report to awaiting_turn_in
+            item = conn.execute("SELECT * FROM items ORDER BY id DESC LIMIT 1").fetchone()
+            if item:
+                iid = item["id"]
+                conn.execute("DELETE FROM match_feedback WHERE item_id=?", (iid,))
+                conn.execute("DELETE FROM matching_run_results WHERE item_id=?", (iid,))
+                conn.execute("DELETE FROM matches WHERE item_id=?", (iid,))
+                conn.execute("DELETE FROM item_photos WHERE item_id=?", (iid,))
+                conn.execute("DELETE FROM items WHERE id=?", (iid,))
+                if item["found_report_id"]:
+                    conn.execute("UPDATE found_reports SET status='awaiting_turn_in' WHERE id=?", (item["found_report_id"],))
+                    msg = f"Undid Receive item — Found report #{item['found_report_id']} is back to Awaiting arrival."
+                else:
+                    msg = f"Undid Receive item — Removed inventory item #{iid}."
+                AuditLog(conn).record(actor, "DEMO_UNDO", msg)
+                return {"undone": True, "message": msg}
+
+            return {"undone": False, "message": "Nothing left to undo."}
+
     def create_lost_report_for_guest(self, staff, data, auth=None, ip='local'):
         return self.reports.create_lost_report_for_guest(staff, data, auth, ip)
 

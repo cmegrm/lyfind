@@ -3167,9 +3167,12 @@ function formShell(title, text, name, body, submitLabel, context, wizard) {
     || (name === 'match-decision' && context?.confirmed === false)
     || (name === 'review' && context?.action === 'hide');
   const steps = wizard ? `<ol class="wizard-steps" aria-label="Form steps">${wizard.map((label, index) => `<li class="${index === 0 ? 'now' : ''}">${svg(index === 0 ? 'camera' : 'shield')} ${label}</li>`).join('')}</ol>` : '';
+  const demoFill = state.config.demo_mode && ['lost', 'found', 'receive', 'claim', 'decision', 'consent', 'approve', 'release'].includes(name)
+    ? `<button class="btn secondary sm demo-fill-btn" type="button" data-action="demo-fill-form">Demo fill</button>`
+    : '';
   const actions = wizard
-    ? `<div class="modal-actions"><button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn" type="button" data-wizard="back" hidden>Back</button><button class="btn primary" type="button" data-wizard="next">Next</button><button class="btn primary" type="submit" hidden>${submitLabel}</button></div>`
-    : `<div class="modal-actions"><button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn ${destructive ? 'danger' : 'primary'}" type="submit">${submitLabel}</button></div>`;
+    ? `<div class="modal-actions">${demoFill}<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn" type="button" data-wizard="back" hidden>Back</button><button class="btn primary" type="button" data-wizard="next">Next</button><button class="btn primary" type="submit" hidden>${submitLabel}</button></div>`
+    : `<div class="modal-actions">${demoFill}<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn ${destructive ? 'danger' : 'primary'}" type="submit">${submitLabel}</button></div>`;
   const reviewStage = { review: 0, 'match-decision': 1, decision: 2, consent: 2, approve: 2, release: 3 }[name];
   const process = reviewStage === undefined ? '' : `<ol class="review-process" aria-label="Return process">${['Check report', 'Compare match', 'Verify ownership', 'Hand over'].map((label, index) => `<li class="${index === reviewStage ? 'current' : index < reviewStage ? 'complete' : ''}"${index === reviewStage ? ' aria-current="step"' : ''}><span aria-hidden="true">${index < reviewStage ? svg('check') : index + 1}</span>${label}</li>`).join('')}</ol>`;
   openModal(`<div class="modal-head"><div><h2 id="modal-title">${title}</h2><p>${text}</p></div><button class="icon-button" type="button" data-action="close-modal" aria-label="Close" title="Close">${svg('close')}</button></div><form class="modal-form" data-form="${name}" ${['feedback', 'switch-account', 'roster-add', 'receive'].includes(name) ? 'novalidate' : ''} data-context="${esc(JSON.stringify(context || {}))}"><div class="modal-body"><div class="form-error" hidden role="alert" tabindex="-1"></div>${process}${steps}${body}</div>${actions}</form>`);
@@ -3184,12 +3187,17 @@ function lockBox(name, label, why) {
 function confirmAction(title, text, lock, submit, next, path, payload, message) {
   formShell(title, text, 'confirm-action', `${lockBox('confirmed', lock, 'Tick the box to continue.')}${next ? nextNote(next) : ''}`, submit, { path, payload: payload || {}, message });
 }
+function aiPhotoBar() {
+  return `<div class="ai-photo-bar" data-ai-photo-bar hidden><button class="btn secondary sm" type="button" data-action="ai-describe-photo">${svg('match')} Fill details with AI</button><span class="ai-photo-status" data-ai-photo-status>Pick a photo to fill item details automatically.</span></div>`;
+}
 function lostSheet(forGuest) {
-  const email = forGuest ? formSection('Guest', field('guest_email', "Guest's personal email", 'email', { required: true, wide: true, maxlength: 254, autocomplete: 'email', placeholder: 'visitor@example.com', hint: 'Ask the visitor to confirm this address. If they have no Guest account yet, we email them a code and save this report when they finish.' })) : '';
+  const email = forGuest ? formSection('Guest', field('guest_email', "Guest's personal email", 'email', { required: true, wide: true, maxlength: 254, autocomplete: 'email', placeholder: 'visitor@example.com', hint: 'We email them a sign-up code and link this report automatically.' })) : '';
   const tip = CATEGORY_TIPS.other;
+  const photos = `${field('photo_id', 'Main photo of your item', 'file', { wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Upload a clear photo first so AI can fill in the details.' })}${aiPhotoBar()}${!forGuest && state.config.lost_extra_photo_limit > 0 ? field('extra_photos', 'Other views', 'file', { multiple: true, wide: true, accept: 'image/png,image/jpeg,image/webp', hint: `Optional, up to ${state.config.lost_extra_photo_limit} extra photos.` }) : ''}`;
   return `${email}
-    ${formSection('Item and location', `<div class="pair">${categoryField()}${dateField('date_lost', 'When did you lose it?', { report: true })}</div>${field('description', 'What did you lose?', 'textarea', { required: true, wide: true, maxlength: 2000, placeholder: `For example: ${tip[0]}.`, hint: 'Describe the item type, material, and visible features' })}<div class="pair">${placeFields('', 'Where was it last seen?')}${timeField('time_lost', 'About what time?', 'Optional. It helps CSA guess where it could be.')}</div>`)}
-    ${formSection('Identifying details and photos', `<div class="pair">${colorField()}${brandFields()}</div>${field('identifying_marks', 'What makes it yours?', 'textarea', { wide: true, maxlength: 2000, placeholder: tip[1], hint: 'Private to CSA: describe unique marks or contents that help prove ownership' })}${field('photo_id', 'Main photo of your item', 'file', { wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Use a photo of your actual item, if you have one — JPEG, PNG, or WebP up to 5 MB' })}${!forGuest && state.config.lost_extra_photo_limit > 0 ? field('extra_photos', 'Other views of the same item', 'file', { multiple: true, wide: true, accept: 'image/png,image/jpeg,image/webp', hint: `Up to ${state.config.lost_extra_photo_limit} extra JPEG, PNG, or WebP photos, 5 MB each.` }) : ''}`)}`;
+    ${formSection('Photo (start here)', photos)}
+    ${formSection('Item and location', `<div class="pair">${categoryField()}${dateField('date_lost', 'When did you lose it?', { report: true })}</div>${field('description', 'What did you lose?', 'textarea', { required: true, wide: true, maxlength: 2000, placeholder: `For example: ${tip[0]}.` })}<div class="pair">${placeFields('', 'Where was it last seen?')}${timeField('time_lost', 'About what time?')}</div>`)}
+    ${formSection('Identifying details', `<div class="pair">${colorField()}${brandFields()}</div>${field('identifying_marks', 'What makes it yours?', 'textarea', { wide: true, maxlength: 2000, placeholder: tip[1], hint: 'Private to CSA: unique marks, contents, or Bluetooth name.' })}`)}`;
 }
 function lostForm() {
   formShell('Report a lost item', 'Share where and when you last had the item.', 'lost', lostSheet(false), 'Submit lost report');
@@ -3246,19 +3254,23 @@ function watchDeskHold(hold) {
 }
 function foundSheet() {
   const tip = CATEGORY_TIPS.other;
-  return `${formSection('Item and location', `<div class="pair">${categoryField()}${dateField('date_found', 'When did you find it?', { report: true })}</div>${field('description', 'What did you find?', 'textarea', { required: true, wide: true, maxlength: 2000, placeholder: `For example: ${tip[0]}.`, hint: 'Describe visible features without including names or ID numbers' })}<div class="pair">${placeFields('', 'Where did you find it?')}${timeField('time_found', 'About what time?', 'Optional.')}</div>`)}
-    ${formSection('Identifying details and photos', `<div class="pair">${colorField()}${brandFields()}</div>${field('photo_id', 'Photo of the item', 'file', { wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Take one if you can. CSA takes its own photo when the item arrives. JPEG, PNG, or WebP, up to 5 MB.' })}`)}
-    ${formSection('Current location', `${field('where_now', 'Where is the item now?', 'select', { required: true, wide: true, value: 'with_me', options: WHERE_NOW })}<div class="turn-in">${dateField('turn_in_deadline', 'When will you bring it to CSA?', { min: today(), value: today(), hint: 'Defaults to today. You can pick a later day.' })}</div><p class="note where-note" role="note" data-where-note>Bring it to the CSA office by that day. Nobody can claim it before it arrives.</p>${nextNote('CSA adds the item to Found items when it arrives. If the owner reported it lost, a match can follow.')}`)}`;
+  const photo = `${field('photo_id', 'Photo of the item', 'file', { wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Upload a clear photo so AI can help fill the form.' })}${aiPhotoBar()}`;
+  return `${formSection('Photo (start here)', photo)}
+    ${formSection('Item and location', `<div class="pair">${categoryField()}${dateField('date_found', 'When did you find it?', { report: true })}</div>${field('description', 'What did you find?', 'textarea', { required: true, wide: true, maxlength: 2000, placeholder: `For example: ${tip[0]}.` })}<div class="pair">${placeFields('', 'Where did you find it?')}${timeField('time_found', 'About what time?')}</div>`)}
+    ${formSection('Color and brand', `<div class="pair">${colorField()}${brandFields()}</div>`)}
+    ${formSection('Current location', `${field('where_now', 'Where is the item now?', 'select', { required: true, wide: true, value: 'with_me', options: WHERE_NOW })}<div class="turn-in">${dateField('turn_in_deadline', 'When will you bring it to CSA?', { min: today(), value: today() })}</div><p class="note where-note" role="note" data-where-note>Bring it to CSA by that day. Nobody can claim it before arrival.</p>${nextNote('CSA adds the item to Found items when it arrives.')}`)}`;
 }
 function foundForm() {
   formShell('Report a found item', 'Tell CSA where the item is now. CSA records custody after receiving it.', 'found', foundSheet(), 'Submit found report');
   modal.classList.add('sheet');
 }
 function foundItemSheet(found) {
-  const linked = found ? `<input type="hidden" name="found_report_id" value="${esc(found.id)}"><p class="note" role="note">This is the item from the found report. Confirm it is in the office.</p>` : '';
+  const linked = found ? `<input type="hidden" name="found_report_id" value="${esc(found.id)}"><p class="note" role="note">From this found report. Confirm it is physically in the office.</p>` : '';
+  const photos = `${field('photo_id', 'Office photo of the item', 'file', { required: true, wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Photograph the item at the desk. AI can also fill blank fields.' })}${aiPhotoBar()}${field('extra_photos', 'Additional views', 'file', { multiple: true, wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Optional, up to three extra views.' })}`;
   return `${linked ? `<section class="form-section">${linked}</section>` : ''}
+    ${formSection('Photo (start here)', photos)}
     ${formSection('Item and location', `<div class="pair">${categoryField(found?.category)}${dateField('date_found', 'Date found', { report: true, value: found?.date_found || today() })}</div>${field('description', 'What is it?', 'textarea', { required: true, wide: true, maxlength: 2000, value: found?.description || '', placeholder: 'For example: a black umbrella left at the JPL lobby.' })}${placeFields(found?.place || '')}`)}
-    ${formSection('Office inventory details', `<div class="pair">${colorField(found?.color)}${brandFields(found?.brand)}</div>${field('unclaimed_after_days', 'Keep for how many days?', 'number', { required: true, value: Math.min(30, Math.max(1, state.config.default_holding_days || 30)), min: 1, max: 30, hint: 'Choose 1–30 whole days (up to one month). After this period, CSA can mark an available item unclaimed.' })}${field('private_details', 'Private details', 'textarea', { required: true, wide: true, maxlength: 3000, placeholder: 'For example: initials inside the lining, a scratch near the zipper, or an item tucked in a pocket.', hint: 'Staff only. Record distinctive details the owner can describe. Do not include passwords, full ID numbers, or answers you would read aloud.' })}${field('photo_id', 'Photo of the item', 'file', { required: true, wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Photograph the item in front of you. JPEG, PNG, or WebP, up to 5 MB.' })}${field('extra_photos', 'Additional views', 'file', { multiple: true, wide: true, accept: 'image/png,image/jpeg,image/webp', hint: 'Up to three photos. Show the back, side, or a distinctive feature.' })}${nextNote('The item shows in Found items, and matching runs right away.')}`)}`;
+    ${formSection('Office inventory details', `<div class="pair">${colorField(found?.color)}${brandFields(found?.brand)}</div>${field('unclaimed_after_days', 'Keep for how many days?', 'number', { required: true, value: Math.min(30, Math.max(1, state.config.default_holding_days || 30)), min: 1, max: 30, hint: 'Choose 1–30 days.' })}${field('private_details', 'Private details', 'textarea', { required: true, wide: true, maxlength: 3000, placeholder: 'Unique marks, contents, or Bluetooth pairing name for ownership checks.', hint: 'Staff only — hidden from claimants.' })}${nextNote('The item shows in Found items, and matching runs right away.')}`)}`;
 }
 function receiveForm(found) {
   formShell('Receive item', 'Use this only after the item is physically in the office.', 'receive', foundItemSheet(found), 'Receive item');
@@ -3664,6 +3676,16 @@ function previewFile(input) {
   if (after?.dataset.photoPreviews === input.name) after.remove();
   fieldEl?.querySelectorAll('[data-error-for]').forEach(item => { item.hidden = true; item.textContent = ''; });
   input.removeAttribute('aria-invalid');
+  if (input.name === 'photo_id' && input.form) {
+    const aiBar = input.form.querySelector('[data-ai-photo-bar]');
+    const aiStatus = input.form.querySelector('[data-ai-photo-status]');
+    if (aiBar) aiBar.hidden = !files.length;
+    if (aiStatus) {
+      aiStatus.textContent = files.length
+        ? 'Ready — let Gemini AI read this photo and fill the form.'
+        : 'Pick a photo to fill item details automatically.';
+    }
+  }
   if (!files.length) { if (input.form) { syncValidationSummary(input.form); saveDraft(input.form); } return; }
   const previews = document.createElement('div');
   previews.className = 'photo-previews';
@@ -4192,6 +4214,142 @@ document.addEventListener('click', async event => {
     }
     if (action === 'password-policy') { passwordPolicy(el); return; }
     if (action === 'toggle-theme') { applyTheme(readTheme() === 'dark' ? 'light' : 'dark'); return; }
+    if (action === 'ai-describe-photo') {
+      const form = el.closest('form');
+      const fileInput = form?.querySelector('input[type="file"][name="photo_id"]');
+      const file = fileInput?.files?.[0];
+      if (!file) { toast('Choose a photo first.', true); return; }
+      const statusEl = form.querySelector('[data-ai-photo-status]');
+      el.disabled = true;
+      if (statusEl) statusEl.textContent = 'Reading photo with Gemini AI…';
+      try {
+        const content = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',')[1]);
+          reader.onerror = () => reject(new Error('This image could not be read.'));
+          reader.readAsDataURL(file);
+        });
+        const res = await api('/api/ai/describe-photo', { name: file.name, content });
+        const catSel = form.querySelector('select[name="category"]');
+        if (catSel && res.category && [...catSel.options].some(o => o.value === res.category)) {
+          catSel.value = res.category;
+          catSel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const colSel = form.querySelector('select[name="color"]');
+        if (colSel && res.color && [...colSel.options].some(o => o.value === res.color)) {
+          colSel.value = res.color;
+          colSel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const brandChoice = form.querySelector('select[name="brand_choice"]');
+        const brandInput = form.querySelector('input[name="brand"]');
+        if (brandChoice) {
+          brandChoice.value = res.brand ? 'known' : 'unknown';
+          brandChoice.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (brandInput && res.brand) {
+          brandInput.value = res.brand;
+          brandInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const descBox = form.querySelector('textarea[name="description"]');
+        if (descBox && res.description) {
+          descBox.value = res.description;
+          descBox.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (statusEl) statusEl.textContent = 'Filled from photo with Gemini AI. Check and edit anything you like.';
+        toast('Details filled from photo using Gemini AI.');
+      } catch (error) {
+        if (statusEl) statusEl.textContent = error.message || 'Could not read that photo right now. Type details manually.';
+        toast(error.message || 'AI photo fill could not run right now.', true);
+      } finally {
+        el.disabled = false;
+      }
+      return;
+    }
+    if (action === 'demo-fill-form') {
+      if (!state.config.demo_mode) return;
+      const form = el.closest('form');
+      if (!form) return;
+      const kind = form.dataset.form;
+      const setIfEmpty = (sel, val, ev = 'input') => {
+        const node = form.querySelector(sel);
+        if (!node || String(node.value || '').trim()) return;
+        node.value = val;
+        node.dispatchEvent(new Event(ev, { bubbles: true }));
+      };
+      if (['lost', 'found', 'receive'].includes(kind)) {
+        setIfEmpty('select[name="category"]', 'earphones', 'change');
+        setIfEmpty('select[name="color"]', 'White', 'change');
+        const bc = form.querySelector('select[name="brand_choice"]');
+        const bi = form.querySelector('input[name="brand"]');
+        const body = form.querySelector('.modal-body');
+        const prevScroll = body ? body.scrollTop : 0;
+        if (bc && bc.value === 'unknown') {
+          bc.value = 'known';
+          bc.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (bi && !bi.value.trim()) {
+          bi.value = 'Apple';
+          bi.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (body) body.scrollTop = prevScroll;
+        setIfEmpty('textarea[name="description"]',
+          kind === 'lost' ? 'White wireless earbuds charging case with smooth rounded lid' : 'White wireless earbuds charging case found on a library desk');
+        setIfEmpty('select[name="place"]', 'Academic Resource Center (Library)', 'change');
+        if (kind === 'lost') {
+          setIfEmpty('select[name="time_lost"]', 'Afternoon', 'change');
+          setIfEmpty('textarea[name="identifying_marks"]', 'Bluetooth name is Philip Buds and small mark inside the upper lid.');
+        } else if (kind === 'found') {
+          setIfEmpty('select[name="time_found"]', 'Afternoon', 'change');
+          setIfEmpty('select[name="where_now"]', 'with_me', 'change');
+        } else {
+          setIfEmpty('textarea[name="private_details"]', 'Bluetooth pairing name Philip Buds; small light mark inside the lid hinge.');
+        }
+      } else if (kind === 'claim') {
+        setIfEmpty('textarea[name="details"]', 'Bluetooth name shows Philip Buds and there is a light mark inside the lid.');
+        const box = form.querySelector('input[name="consent"]');
+        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
+      } else if (kind === 'decision') {
+        setIfEmpty('textarea[name="reason"]', 'Ownership answers match the recorded private details.');
+        const box = form.querySelector('input[name="checked"]');
+        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
+      } else if (kind === 'consent') {
+        const box = form.querySelector('input[name="in_person"]');
+        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
+      } else if (kind === 'approve') {
+        const makeSampleFile = async (filename, title, bg) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 480; canvas.height = 300;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = bg; ctx.fillRect(0, 0, 480, 300);
+          ctx.strokeStyle = '#17365d'; ctx.lineWidth = 6; ctx.strokeRect(14, 14, 452, 272);
+          ctx.fillStyle = '#17365d'; ctx.font = 'bold 26px Arial'; ctx.fillText(title, 36, 90);
+          ctx.fillStyle = '#475569'; ctx.font = '18px Arial'; ctx.fillText('Fictional Demo Sample Only — LyFind', 36, 150);
+          const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+          return new File([blob], filename, { type: 'image/png' });
+        };
+        for (const [fieldName, filename, label, color] of [
+          ['claimant_photo', 'demo_claimant.png', 'Sample Claimant Photo', '#eff6ff'],
+          ['id_photo', 'demo_student_id.png', 'Sample Campus ID Card', '#fef3c7'],
+          ['signature', 'demo_signature.png', 'Sample Signature: J. P. Barinan', '#f8fafc'],
+        ]) {
+          const inp = form.querySelector(`input[name="${fieldName}"]`);
+          if (inp && !inp.files?.length) {
+            const dt = new DataTransfer();
+            dt.items.add(await makeSampleFile(filename, label, color));
+            inp.files = dt.files;
+            previewFile(inp);
+          }
+        }
+        setIfEmpty('textarea[name="handover_note"]', 'Verified claimant ID, photo, and signature at CSA desk.');
+        const box = form.querySelector('input[name="verified"]');
+        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
+      } else if (kind === 'release') {
+        const box = form.querySelector('input[name="confirmed"]');
+        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
+      }
+      toast('Demo details filled.');
+      return;
+    }
     if (action === 'quick-demo') { openDemoAccountsModal(); return; }
     if (action === 'undo-demo-step') {
       if (!state.config.demo_mode || state.authBusy) return;

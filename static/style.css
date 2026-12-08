@@ -2955,3 +2955,28 @@ html[data-theme="dark"] .quick-control:hover { background: rgba(255, 255, 255, 0
 html[data-theme="dark"] .quick-account { background: rgba(255, 255, 255, 0.04); }
 html[data-theme="dark"] .quick-account:hover { background: rgba(255, 255, 255, 0.09); }
 html[data-theme="dark"] .quick-account-icon { background: rgba(255, 255, 255, 0.08); }
+.ai-photo-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--corner-control);
+  background: var(--gray-50);
+}
+.brand-name { margin-top: 8px; }
+.ai-photo-status {
+  font-size: 0.84rem;
+  color: var(--muted);
+  flex: 1 1 200px;
+}
+.demo-fill-btn {
+  margin-right: auto;
+  opacity: 0.85;
+}
+html[data-theme="dark"] .ai-photo-bar {
+  background: rgba(255, 255, 255, 0.05);
+}

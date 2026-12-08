@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from lyfind.ai_runtime import LocalAI
 from lyfind.configuration import check_configuration
 from lyfind.database import Database
+from lyfind.domain import DomainError
 from lyfind.gemini_matching import (
     DEFAULT_GEMINI_MODEL,
     GeminiClientAdapter,
@@ -260,3 +261,46 @@ class OnlineHostingAndWsgiTests(unittest.TestCase):
                         parsed = json.loads(body)
                         self.assertTrue(parsed["ok"])
                         self.assertEqual(parsed["data"]["application"], "lyfind")
+
+
+class GeminiPhotoFillTests(unittest.TestCase):
+    def test_describe_photo_bytes_normalizes_gemini_json(self):
+        fake_client = MagicMock()
+        fake_client.interactions.create.return_value = types.SimpleNamespace(
+            output_text=json.dumps({
+                "category": "EARPHONES",
+                "color": "white",
+                "brand": "  Apple  ",
+                "description": "White wireless earbuds charging case with smooth rounded lid.",
+            })
+        )
+        adapter = GeminiClientAdapter(api_key="test-key", client=fake_client)
+        result = adapter.describe_photo_bytes(sample_image())
+        self.assertEqual(result["category"], "earphones")
+        self.assertEqual(result["color"], "White")
+        self.assertEqual(result["brand"], "Apple")
+        self.assertIn("wireless earbuds", result["description"].lower())
+
+    def test_application_describe_photo_handles_offline_and_success(self):
+        import base64
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            db = Database(root / "ai.sqlite3")
+            db.initialize()
+            seed_demo(db, root / "uploads")
+            app = Application(db, root, demo_mode=True)
+            with db.connect() as conn:
+                student = User.from_row(conn.execute("SELECT * FROM users WHERE role='student' LIMIT 1").fetchone())
+            payload = {"content": base64.b64encode(sample_image()).decode("ascii")}
+            with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+                with self.assertRaises(DomainError) as ctx:
+                    app.describe_photo(student, payload)
+                self.assertEqual(ctx.exception.status, 503)
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+                with patch("lyfind.gemini_matching.GeminiClientAdapter.describe_photo_bytes", return_value={
+                    "category": "earphones", "color": "White", "brand": "Apple",
+                    "description": "White wireless earbuds case.", "model": "gemini-4-hydrogen",
+                }):
+                    out = app.describe_photo(student, payload)
+            self.assertEqual(out["category"], "earphones")
+            self.assertEqual(out["brand"], "Apple")

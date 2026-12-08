@@ -271,6 +271,8 @@ class Application:
                 return self.service.change_password(user, data)
             if path == "/api/uploads":
                 return self.save_upload(user, data)
+            if path == "/api/ai/describe-photo":
+                return self.describe_photo(user, data)
             s = self.service
             routes = {
                 "/api/feedback": lambda: s.submit_feedback(user, data),
@@ -358,6 +360,28 @@ class Application:
         except Exception:
             path.unlink(missing_ok=True)
             raise
+
+    def describe_photo(self, user, data):
+        """Read one uploaded item photo with Gemini and return suggested form fields."""
+        if not user or user.blocked or not user.active:
+            raise DomainError("Please sign in to use AI photo fill.", 403)
+        content = str(data.get("content", ""))
+        if len(content) > 7 * 1024 * 1024:
+            raise DomainError("That photo is too big. Choose one that is 5 MB or smaller.", 413)
+        try:
+            raw = base64.b64decode(content, validate=True)
+        except (ValueError, binascii.Error):
+            raise DomainError("The image could not be read.") from None
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            raise DomainError("That photo is too big. Choose one that is 5 MB or smaller.")
+        inspect_photo(raw, require_decoder=not self.demo_mode)
+        if not os.environ.get("GEMINI_API_KEY", "").strip():
+            raise DomainError("AI photo fill is currently offline. Please enter the item details manually.", 503)
+        from lyfind.gemini_matching import GeminiClientAdapter
+        try:
+            return GeminiClientAdapter().describe_photo_bytes(raw)
+        except Exception as error:
+            raise DomainError("AI could not read that photo right now. You can still type the details manually.", 503) from error
 
 
 # JPEG magic also covers iPhone Live Photo stills (MPO). HEIC is refused with a clearer message.

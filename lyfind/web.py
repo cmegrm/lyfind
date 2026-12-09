@@ -378,8 +378,9 @@ class Application:
         if not os.environ.get("GEMINI_API_KEY", "").strip():
             raise DomainError("AI photo fill is currently offline. Please enter the item details manually.", 503)
         from lyfind.gemini_matching import GeminiClientAdapter
+        include_private = str(data.get("mode", "")).strip().lower() == "receive" and user.role in {"staff", "admin"}
         try:
-            return GeminiClientAdapter().describe_photo_bytes(raw)
+            return GeminiClientAdapter().describe_photo_bytes(raw, include_private_details=include_private)
         except Exception as error:
             raise DomainError("AI could not read that photo right now. You can still type the details manually.", 503) from error
 

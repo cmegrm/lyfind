@@ -3167,12 +3167,9 @@ function formShell(title, text, name, body, submitLabel, context, wizard) {
     || (name === 'match-decision' && context?.confirmed === false)
     || (name === 'review' && context?.action === 'hide');
   const steps = wizard ? `<ol class="wizard-steps" aria-label="Form steps">${wizard.map((label, index) => `<li class="${index === 0 ? 'now' : ''}">${svg(index === 0 ? 'camera' : 'shield')} ${label}</li>`).join('')}</ol>` : '';
-  const demoFill = state.config.demo_mode && ['lost', 'found', 'receive', 'claim', 'decision', 'consent', 'approve', 'release'].includes(name)
-    ? `<button class="btn secondary sm demo-fill-btn" type="button" data-action="demo-fill-form">Demo fill</button>`
-    : '';
   const actions = wizard
-    ? `<div class="modal-actions">${demoFill}<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn" type="button" data-wizard="back" hidden>Back</button><button class="btn primary" type="button" data-wizard="next">Next</button><button class="btn primary" type="submit" hidden>${submitLabel}</button></div>`
-    : `<div class="modal-actions">${demoFill}<button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn ${destructive ? 'danger' : 'primary'}" type="submit">${submitLabel}</button></div>`;
+    ? `<div class="modal-actions"><button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn" type="button" data-wizard="back" hidden>Back</button><button class="btn primary" type="button" data-wizard="next">Next</button><button class="btn primary" type="submit" hidden>${submitLabel}</button></div>`
+    : `<div class="modal-actions"><button class="btn" type="button" data-action="close-modal">Cancel</button><button class="btn ${destructive ? 'danger' : 'primary'}" type="submit">${submitLabel}</button></div>`;
   const reviewStage = { review: 0, 'match-decision': 1, decision: 2, consent: 2, approve: 2, release: 3 }[name];
   const process = reviewStage === undefined ? '' : `<ol class="review-process" aria-label="Return process">${['Check report', 'Compare match', 'Verify ownership', 'Hand over'].map((label, index) => `<li class="${index === reviewStage ? 'current' : index < reviewStage ? 'complete' : ''}"${index === reviewStage ? ' aria-current="step"' : ''}><span aria-hidden="true">${index < reviewStage ? svg('check') : index + 1}</span>${label}</li>`).join('')}</ol>`;
   openModal(`<div class="modal-head"><div><h2 id="modal-title">${title}</h2><p>${text}</p></div><button class="icon-button" type="button" data-action="close-modal" aria-label="Close" title="Close">${svg('close')}</button></div><form class="modal-form" data-form="${name}" ${['feedback', 'switch-account', 'roster-add', 'receive'].includes(name) ? 'novalidate' : ''} data-context="${esc(JSON.stringify(context || {}))}"><div class="modal-body"><div class="form-error" hidden role="alert" tabindex="-1"></div>${process}${steps}${body}</div>${actions}</form>`);
@@ -4219,7 +4216,11 @@ document.addEventListener('click', async event => {
       const fileInput = form?.querySelector('input[type="file"][name="photo_id"]');
       const file = fileInput?.files?.[0];
       if (!file) { toast('Choose a photo first.', true); return; }
+      const mode = form.dataset.form || '';
+      const isReceive = mode === 'receive';
       const statusEl = form.querySelector('[data-ai-photo-status]');
+      const body = form.querySelector('.modal-body');
+      const prevScroll = body ? body.scrollTop : 0;
       el.disabled = true;
       if (statusEl) statusEl.textContent = 'Reading photo with Gemini AI…';
       try {
@@ -4229,125 +4230,52 @@ document.addEventListener('click', async event => {
           reader.onerror = () => reject(new Error('This image could not be read.'));
           reader.readAsDataURL(file);
         });
-        const res = await api('/api/ai/describe-photo', { name: file.name, content });
+        const res = await api('/api/ai/describe-photo', { name: file.name, content, mode });
         const catSel = form.querySelector('select[name="category"]');
-        if (catSel && res.category && [...catSel.options].some(o => o.value === res.category)) {
+        if (catSel && res.category && (!isReceive || !catSel.value) && [...catSel.options].some(o => o.value === res.category)) {
           catSel.value = res.category;
           catSel.dispatchEvent(new Event('change', { bubbles: true }));
         }
         const colSel = form.querySelector('select[name="color"]');
-        if (colSel && res.color && [...colSel.options].some(o => o.value === res.color)) {
+        if (colSel && res.color && (!isReceive || !colSel.value) && [...colSel.options].some(o => o.value === res.color)) {
           colSel.value = res.color;
           colSel.dispatchEvent(new Event('change', { bubbles: true }));
         }
         const brandChoice = form.querySelector('select[name="brand_choice"]');
         const brandInput = form.querySelector('input[name="brand"]');
-        if (brandChoice) {
+        if (brandChoice && (!isReceive || brandChoice.value === 'unknown')) {
           brandChoice.value = res.brand ? 'known' : 'unknown';
           brandChoice.dispatchEvent(new Event('change', { bubbles: true }));
         }
-        if (brandInput && res.brand) {
+        if (brandInput && res.brand && (!isReceive || !brandInput.value.trim())) {
           brandInput.value = res.brand;
           brandInput.dispatchEvent(new Event('input', { bubbles: true }));
         }
         const descBox = form.querySelector('textarea[name="description"]');
-        if (descBox && res.description) {
+        if (descBox && res.description && (!isReceive || !descBox.value.trim())) {
           descBox.value = res.description;
           descBox.dispatchEvent(new Event('input', { bubbles: true }));
         }
-        if (statusEl) statusEl.textContent = 'Filled from photo with Gemini AI. Check and edit anything you like.';
-        toast('Details filled from photo using Gemini AI.');
+        const privBox = form.querySelector('textarea[name="private_details"]');
+        if (privBox && res.private_details) {
+          privBox.value = res.private_details;
+          privBox.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (body) body.scrollTop = prevScroll;
+        if (statusEl) {
+          statusEl.textContent = isReceive && res.private_details
+            ? 'Filled office details and private verification notes with Gemini AI.'
+            : 'Filled from photo with Gemini AI. Check and edit anything you like.';
+        }
+        toast(isReceive && res.private_details
+          ? 'Office details and private notes filled using Gemini AI.'
+          : 'Details filled from photo using Gemini AI.');
       } catch (error) {
         if (statusEl) statusEl.textContent = error.message || 'Could not read that photo right now. Type details manually.';
         toast(error.message || 'AI photo fill could not run right now.', true);
       } finally {
         el.disabled = false;
       }
-      return;
-    }
-    if (action === 'demo-fill-form') {
-      if (!state.config.demo_mode) return;
-      const form = el.closest('form');
-      if (!form) return;
-      const kind = form.dataset.form;
-      const setIfEmpty = (sel, val, ev = 'input') => {
-        const node = form.querySelector(sel);
-        if (!node || String(node.value || '').trim()) return;
-        node.value = val;
-        node.dispatchEvent(new Event(ev, { bubbles: true }));
-      };
-      if (['lost', 'found', 'receive'].includes(kind)) {
-        setIfEmpty('select[name="category"]', 'earphones', 'change');
-        setIfEmpty('select[name="color"]', 'White', 'change');
-        const bc = form.querySelector('select[name="brand_choice"]');
-        const bi = form.querySelector('input[name="brand"]');
-        const body = form.querySelector('.modal-body');
-        const prevScroll = body ? body.scrollTop : 0;
-        if (bc && bc.value === 'unknown') {
-          bc.value = 'known';
-          bc.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        if (bi && !bi.value.trim()) {
-          bi.value = 'Apple';
-          bi.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        if (body) body.scrollTop = prevScroll;
-        setIfEmpty('textarea[name="description"]',
-          kind === 'lost' ? 'White wireless earbuds charging case with smooth rounded lid' : 'White wireless earbuds charging case found on a library desk');
-        setIfEmpty('select[name="place"]', 'Academic Resource Center (Library)', 'change');
-        if (kind === 'lost') {
-          setIfEmpty('select[name="time_lost"]', 'Afternoon', 'change');
-          setIfEmpty('textarea[name="identifying_marks"]', 'Bluetooth name is Philip Buds and small mark inside the upper lid.');
-        } else if (kind === 'found') {
-          setIfEmpty('select[name="time_found"]', 'Afternoon', 'change');
-          setIfEmpty('select[name="where_now"]', 'with_me', 'change');
-        } else {
-          setIfEmpty('textarea[name="private_details"]', 'Bluetooth pairing name Philip Buds; small light mark inside the lid hinge.');
-        }
-      } else if (kind === 'claim') {
-        setIfEmpty('textarea[name="details"]', 'Bluetooth name shows Philip Buds and there is a light mark inside the lid.');
-        const box = form.querySelector('input[name="consent"]');
-        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
-      } else if (kind === 'decision') {
-        setIfEmpty('textarea[name="reason"]', 'Ownership answers match the recorded private details.');
-        const box = form.querySelector('input[name="checked"]');
-        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
-      } else if (kind === 'consent') {
-        const box = form.querySelector('input[name="in_person"]');
-        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
-      } else if (kind === 'approve') {
-        const makeSampleFile = async (filename, title, bg) => {
-          const canvas = document.createElement('canvas');
-          canvas.width = 480; canvas.height = 300;
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = bg; ctx.fillRect(0, 0, 480, 300);
-          ctx.strokeStyle = '#17365d'; ctx.lineWidth = 6; ctx.strokeRect(14, 14, 452, 272);
-          ctx.fillStyle = '#17365d'; ctx.font = 'bold 26px Arial'; ctx.fillText(title, 36, 90);
-          ctx.fillStyle = '#475569'; ctx.font = '18px Arial'; ctx.fillText('Fictional Demo Sample Only — LyFind', 36, 150);
-          const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-          return new File([blob], filename, { type: 'image/png' });
-        };
-        for (const [fieldName, filename, label, color] of [
-          ['claimant_photo', 'demo_claimant.png', 'Sample Claimant Photo', '#eff6ff'],
-          ['id_photo', 'demo_student_id.png', 'Sample Campus ID Card', '#fef3c7'],
-          ['signature', 'demo_signature.png', 'Sample Signature: J. P. Barinan', '#f8fafc'],
-        ]) {
-          const inp = form.querySelector(`input[name="${fieldName}"]`);
-          if (inp && !inp.files?.length) {
-            const dt = new DataTransfer();
-            dt.items.add(await makeSampleFile(filename, label, color));
-            inp.files = dt.files;
-            previewFile(inp);
-          }
-        }
-        setIfEmpty('textarea[name="handover_note"]', 'Verified claimant ID, photo, and signature at CSA desk.');
-        const box = form.querySelector('input[name="verified"]');
-        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
-      } else if (kind === 'release') {
-        const box = form.querySelector('input[name="confirmed"]');
-        if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); }
-      }
-      toast('Demo details filled.');
       return;
     }
     if (action === 'quick-demo') { openDemoAccountsModal(); return; }

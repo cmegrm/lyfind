@@ -304,3 +304,34 @@ class GeminiPhotoFillTests(unittest.TestCase):
                     out = app.describe_photo(student, payload)
             self.assertEqual(out["category"], "earphones")
             self.assertEqual(out["brand"], "Apple")
+
+    def test_admin_receive_mode_includes_private_details_only_for_staff_or_admin(self):
+        import base64
+        fake_client = MagicMock()
+        fake_client.interactions.create.return_value = types.SimpleNamespace(
+            output_text=json.dumps({
+                "category": "earphones",
+                "color": "Gray",
+                "brand": "CMF",
+                "description": "Square gray wireless earbuds charging case.",
+                "private_details": "Silver round corner dial and subtle dot-matrix CMF emblem.",
+            })
+        )
+        adapter = GeminiClientAdapter(api_key="test-key", client=fake_client)
+        admin_out = adapter.describe_photo_bytes(sample_image(), include_private_details=True)
+        self.assertIn("dial", admin_out["private_details"])
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            db = Database(root / "ai_admin.sqlite3")
+            db.initialize()
+            seed_demo(db, root / "uploads")
+            app = Application(db, root, demo_mode=True)
+            with db.connect() as conn:
+                student = User.from_row(conn.execute("SELECT * FROM users WHERE role='student' LIMIT 1").fetchone())
+                admin = User.from_row(conn.execute("SELECT * FROM users WHERE role='admin' LIMIT 1").fetchone())
+            payload = {"content": base64.b64encode(sample_image()).decode("ascii"), "mode": "receive"}
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+                with patch("lyfind.gemini_matching.GeminiClientAdapter.describe_photo_bytes", side_effect=lambda raw, include_private_details=False: {"category": "earphones", "color": "Gray", "brand": "CMF", "description": "Square earbuds case.", **({"private_details": "Corner dial."} if include_private_details else {})}):
+                    self.assertNotIn("private_details", app.describe_photo(student, payload))
+                    self.assertEqual(app.describe_photo(admin, payload)["private_details"], "Corner dial.")

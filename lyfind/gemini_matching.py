@@ -62,7 +62,7 @@ DESCRIBE_RESPONSE_SCHEMA = {
         },
         "brand": {
             "type": "string",
-            "description": "Clearly visible brand name on the item (e.g. Herschel, Nike, Apple), or empty string if not clearly visible.",
+            "description": "Clearly visible brand name on the item (e.g. Herschel, Nike, Apple, CMF), or empty string if not clearly visible.",
         },
         "description": {
             "type": "string",
@@ -72,12 +72,30 @@ DESCRIBE_RESPONSE_SCHEMA = {
     "required": ["category", "color", "brand", "description"],
 }
 
+DESCRIBE_ADMIN_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **DESCRIBE_RESPONSE_SCHEMA["properties"],
+        "private_details": {
+            "type": "string",
+            "description": "One short staff-only sentence noting distinctive visible marks, logos, dials, wear, scratches, or unique parts that help verify the true owner. Never transcribe personal names or ID numbers.",
+        },
+    },
+    "required": ["category", "color", "brand", "description", "private_details"],
+}
+
 DESCRIBE_INSTRUCTION = (
     "You help fill out a campus Lost and Found form from one item photo. "
     "Identify the best matching category, main color, clearly visible brand (or empty string if unsure), "
     "and write one short plain-English sentence describing the visible object. "
     "Never transcribe personal names, student ID numbers, credit card numbers, or passwords. "
     "Return valid JSON strictly matching the schema."
+)
+
+DESCRIBE_ADMIN_INSTRUCTION = (
+    DESCRIBE_INSTRUCTION
+    + " Also write one short staff-only private_details note pointing out subtle visible details "
+    "(such as a corner dial, dot-matrix mark, scratches, scuffs, or special hardware) that CSA staff can use to verify the owner."
 )
 
 SYSTEM_INSTRUCTION = (
@@ -250,11 +268,18 @@ class GeminiClientAdapter:
             "summary": summary,
         }
 
-    def describe_photo_bytes(self, raw):
+    def describe_photo_bytes(self, raw, include_private_details=False):
+        prompt = (
+            "Inspect this CSA office custody photo, fill the item fields, and draft a concise staff-only private_details note."
+            if include_private_details
+            else "Inspect this lost or found campus item photo and fill the form fields."
+        )
         inputs = [
-            {"type": "text", "text": "Inspect this lost or found campus item photo and fill the form fields."},
+            {"type": "text", "text": prompt},
             _prepare_image_bytes(raw),
         ]
+        schema = DESCRIBE_ADMIN_RESPONSE_SCHEMA if include_private_details else DESCRIBE_RESPONSE_SCHEMA
+        instruction = DESCRIBE_ADMIN_INSTRUCTION if include_private_details else DESCRIBE_INSTRUCTION
         models_to_try = [self.model] + [m for m in FALLBACK_GEMINI_MODELS if m != self.model]
         interaction = None
         last_error = None
@@ -263,12 +288,12 @@ class GeminiClientAdapter:
                 try:
                     interaction = self._client.interactions.create(
                         model=candidate_model,
-                        system_instruction=DESCRIBE_INSTRUCTION,
+                        system_instruction=instruction,
                         input=inputs,
                         response_format={
                             "type": "text",
                             "mime_type": "application/json",
-                            "schema": DESCRIBE_RESPONSE_SCHEMA,
+                            "schema": schema,
                         },
                         store=False,
                         timeout=15.0,
@@ -297,13 +322,16 @@ class GeminiClientAdapter:
         if brand.lower() in {"unknown", "none", "n/a", "unbranded", "not visible"}:
             brand = ""
         description = " ".join(str(parsed.get("description") or "").split())[:300]
-        return {
+        out = {
             "category": category,
             "color": color,
             "brand": brand,
             "description": description,
             "model": getattr(self, "last_model", self.model),
         }
+        if include_private_details:
+            out["private_details"] = " ".join(str(parsed.get("private_details") or "").split())[:500]
+        return out
 
 
 class GeminiMatchingService(MatchingService):
